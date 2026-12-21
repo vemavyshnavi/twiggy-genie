@@ -1,0 +1,1 @@
+{"root":["./src/app.tsx","./src/api.ts","./src/main.tsx","./src/types.ts","./src/vite-env.d.ts","./src/components/authscreen.tsx","./src/components/geniechatview.tsx","./src/components/ordersview.tsx","./src/components/profilemcpview.tsx","./src/components/restaurantsview.tsx","./src/components/safemarkdown.tsx","./src/components/securityevalsview.tsx"],"version":"5.7.3"}
