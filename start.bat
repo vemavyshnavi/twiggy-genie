@@ -54,13 +54,14 @@ if not exist "%ROOT%\frontend\node_modules" (
 )
 
 REM 6. Start Backend (FastAPI + MCP at :8000) and Frontend (Vite at :5173)
+REM Use /D so paths with spaces (e.g. "Vyshu Doll") always work reliably on any laptop.
 echo [INFO] Starting Twiggy Genie Backend on http://127.0.0.1:8000 (MCP at /mcp) ...
-start "Twiggy Genie Backend" cmd /k "cd /d "%ROOT%\backend" && .venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload"
+start "Twiggy Genie Backend" /D "%ROOT%\backend" cmd /k ".venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload"
 
 timeout /t 3 /nobreak >nul
 
 echo [INFO] Starting Twiggy Genie Frontend on http://localhost:5173 ...
-start "Twiggy Genie Frontend" cmd /k "cd /d "%ROOT%\frontend" && npm run dev"
+start "Twiggy Genie Frontend" /D "%ROOT%\frontend" cmd /k "npm run dev"
 
 timeout /t 3 /nobreak >nul
 
