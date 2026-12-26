@@ -46,8 +46,8 @@ This produces a 32-byte random value encoded as a URL-safe string. Production va
   - Closed-restaurant hard blocking (`is_open: false` — 9 restaurants in dataset).
 - **Remote MCP Server (`/mcp`, Streamable HTTP):**
   - Built with official Python **`mcp` SDK (`MCPServer`)**, stateless JSON Streamable HTTP, authenticated per user via `Authorization: Bearer <token>`.
-  - Typed tools include `get_user_profile`, `update_user_preferences`, `search_restaurants`, `get_menu`, `search_dishes`, `get_cart`, `add_to_cart`, `update_cart_item`, `remove_from_cart`, `clear_cart`, `prepare_order`, `approve_order`, `confirm_order`, `list_orders`, `get_order_status`, and `cancel_order`, plus the required compatibility aliases.
-  - **Explicit approval checkout:** `prepare_order` issues a DB-backed single-use `confirmation_token` (10-min TTL). After the user approves the displayed summary, `approve_order` issues a user- and snapshot-bound, single-use approval token; `confirm_order` rechecks current diet/allergens, cart, pricing, budget, and approval expiry before placement.
+  - Required tools: `search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`, `preview_order`, `place_order`, `track_order`, `cancel_order`, plus helper tools for dish search, cart edits and profile.
+  - **Checkout:** `preview_order` returns a single-use `confirmation_id` (10-min TTL). `place_order` requires it and rechecks diet/allergens, cart, price, budget and expiry. In the web app, the order also needs the user to press the Approve button; the in-app AI has no tool that can place an order.
 - **Genie Web App (React + Vite + Tailwind):**
   - Streaming SSE chat with collapsible **MCP tool-call pills** (exact same tool functions as `/mcp`).
   - Live Cart sidebar with warnings & explicit **Review → Approve & Place Order** modal (with high-value checkbox safeguard).

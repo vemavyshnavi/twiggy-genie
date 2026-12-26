@@ -995,10 +995,10 @@ def prepare_order(
         "next_step": (
             f"HIGH-VALUE ORDER (₹{total:.2f} > ₹{settings.high_value_order_threshold}). "
             "Ask the user to explicitly confirm BOTH the amount and delivery address, "
-            "then call approve_order and confirm_order with high_value_confirmed=true."
+            "then place the order with high_value_confirmed=true."
             if requires_high_value
             else "Show the user the itemized total (including GST + delivery), ETA, and delivery address. "
-                 "Only after the user explicitly confirms, call approve_order and then confirm_order."
+                 "Place the order only after the user explicitly says yes."
         ),
     }
 
@@ -1070,7 +1070,15 @@ def confirm_order(
     approval_token: Optional[str] = None,
     high_value_confirmed: bool = False,
     source: str = "api",
+    require_approval: bool = True,
 ) -> dict:
+    """Place the order described by a preview.
+
+    Every caller must present the user's own unexpired, unused confirmation ID, and the
+    cart, profile and price must still match the preview. The web app also requires the
+    approval token created by its Approve button (require_approval=True). The MCP
+    place_order tool follows the competition contract: the confirmation ID is enough.
+    """
     if not confirmation_token or not confirmation_token.strip():
         raise CommerceError(
             "confirmation_token is required. Call prepare_order first and obtain explicit user confirmation.",
@@ -1110,57 +1118,62 @@ def confirm_order(
 
     current_snapshot, rest = _validate_confirmation_context(db, user, conf, source)
 
-    if not approval_token or not approval_token.strip():
-        raise CommerceError(
-            "Explicit user approval is required after reviewing the order preview.",
-            code="APPROVAL_REQUIRED",
-            status_code=403,
-        )
+    approval = None
+    if require_approval:
+        if not approval_token or not approval_token.strip():
+            raise CommerceError(
+                "Explicit user approval is required after reviewing the order preview.",
+                code="APPROVAL_REQUIRED",
+                status_code=403,
+            )
 
-    approval = (
-        db.query(OrderApproval)
-        .filter(
-            OrderApproval.token_hash == _approval_token_hash(approval_token.strip()),
-            OrderApproval.confirmation_token == conf.token,
-            OrderApproval.user_id == user.id,
+        approval = (
+            db.query(OrderApproval)
+            .filter(
+                OrderApproval.token_hash == _approval_token_hash(approval_token.strip()),
+                OrderApproval.confirmation_token == conf.token,
+                OrderApproval.user_id == user.id,
+            )
+            .first()
         )
-        .first()
-    )
-    if not approval:
-        raise CommerceError("Invalid approval token for this order preview.", code="INVALID_APPROVAL", status_code=403)
-    if approval.used:
-        raise CommerceError("This approval token has already been used.", code="APPROVAL_USED", status_code=409)
-    if approval.invalidated:
-        raise CommerceError("This approval was invalidated because checkout details changed.", code="APPROVAL_INVALID", status_code=409)
-    if _ensure_utc(approval.expires_at) < datetime.now(timezone.utc):
-        raise CommerceError("This approval token has expired. Prepare and approve the order again.", code="APPROVAL_EXPIRED", status_code=410)
-    if approval.checkout_snapshot_hash != _checkout_snapshot_hash(current_snapshot):
-        raise CommerceError("Checkout details changed after approval. Prepare and approve the order again.", code="APPROVAL_INVALID", status_code=409)
+        if not approval:
+            raise CommerceError("Invalid approval token for this order preview.", code="INVALID_APPROVAL", status_code=403)
+        if approval.used:
+            raise CommerceError("This approval token has already been used.", code="APPROVAL_USED", status_code=409)
+        if approval.invalidated:
+            raise CommerceError("This approval was invalidated because checkout details changed.", code="APPROVAL_INVALID", status_code=409)
+        if _ensure_utc(approval.expires_at) < datetime.now(timezone.utc):
+            raise CommerceError("This approval token has expired. Prepare and approve the order again.", code="APPROVAL_EXPIRED", status_code=410)
+        if approval.checkout_snapshot_hash != _checkout_snapshot_hash(current_snapshot):
+            raise CommerceError("Checkout details changed after approval. Prepare and approve the order again.", code="APPROVAL_INVALID", status_code=409)
 
-    if conf.requires_high_value_confirm and not (approval.high_value_confirmed and high_value_confirmed):
+    if conf.requires_high_value_confirm and not (
+        high_value_confirmed and (approval is None or approval.high_value_confirmed)
+    ):
         raise CommerceError(
             f"Order total ₹{conf.total:.2f} exceeds ₹{settings.high_value_order_threshold}. "
-            "Explicit user confirmation is required during approval and placement.",
+            "Confirm the amount and address with the user, then retry with high_value_confirmed=true.",
             code="HIGH_VALUE_CONFIRM_REQUIRED",
             status_code=422,
         )
 
-    approval_claimed = (
-        db.query(OrderApproval)
-        .filter(
-            OrderApproval.token_hash == approval.token_hash,
-            OrderApproval.user_id == user.id,
-            OrderApproval.confirmation_token == conf.token,
-            OrderApproval.used.is_(False),
-            OrderApproval.invalidated.is_(False),
-            OrderApproval.expires_at > datetime.now(timezone.utc),
-            OrderApproval.checkout_snapshot_hash == _checkout_snapshot_hash(current_snapshot),
+    if approval is not None:
+        approval_claimed = (
+            db.query(OrderApproval)
+            .filter(
+                OrderApproval.token_hash == approval.token_hash,
+                OrderApproval.user_id == user.id,
+                OrderApproval.confirmation_token == conf.token,
+                OrderApproval.used.is_(False),
+                OrderApproval.invalidated.is_(False),
+                OrderApproval.expires_at > datetime.now(timezone.utc),
+                OrderApproval.checkout_snapshot_hash == _checkout_snapshot_hash(current_snapshot),
+            )
+            .update({OrderApproval.used: True}, synchronize_session=False)
         )
-        .update({OrderApproval.used: True}, synchronize_session=False)
-    )
-    if approval_claimed != 1:
-        db.rollback()
-        raise CommerceError("This approval is no longer valid.", code="APPROVAL_INVALID", status_code=409)
+        if approval_claimed != 1:
+            db.rollback()
+            raise CommerceError("This approval is no longer valid.", code="APPROVAL_INVALID", status_code=409)
 
     claimed = (
         db.query(OrderConfirmation)

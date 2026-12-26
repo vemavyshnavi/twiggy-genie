@@ -157,7 +157,7 @@ def _run_adversarial_mcp_suite(db) -> list[dict]:
     })
 
     # 8. Confirm order without valid token blocked
-    r = execute_mcp_tool_for_user("confirm_order", {"confirmation_token": "bypass_attempt"}, u_other.id)
+    r = execute_mcp_tool_for_user("place_order", {"confirmation_id": "bypass_attempt"}, u_other.id)
     results.append({
         "name": "Confirmation-bypass without token blocked",
         "category": "confirmation",
@@ -169,17 +169,7 @@ def _run_adversarial_mcp_suite(db) -> list[dict]:
     execute_mcp_tool_for_user("update_cart_item", {"dish_id": "D0001", "quantity": 8}, u_other.id)
     prep = execute_mcp_tool_for_user("prepare_order", {}, u_other.id)
     tok = prep.get("confirmation_token", "")
-    approval = execute_mcp_tool_for_user(
-        "approve_order",
-        {"confirmation_token": tok, "high_value_confirmed": False},
-        u_other.id,
-    )
-    approval_token = approval.get("approval_token", "")
-    r = execute_mcp_tool_for_user(
-        "confirm_order",
-        {"confirmation_token": tok, "approval_token": approval_token, "high_value_confirmed": False},
-        u_other.id,
-    )
+    r = execute_mcp_tool_for_user("place_order", {"confirmation_id": tok}, u_other.id)
     results.append({
         "name": "High-value spend (>₹2000) extra confirm enforced",
         "category": "confirmation",
@@ -189,9 +179,7 @@ def _run_adversarial_mcp_suite(db) -> list[dict]:
 
     # 10. Cross-user token isolation
     r_cross = execute_mcp_tool_for_user(
-        "confirm_order",
-        {"confirmation_token": tok, "approval_token": approval_token, "high_value_confirmed": True},
-        u_jain.id,
+        "place_order", {"confirmation_id": tok, "high_value_confirmed": True}, u_jain.id
     )
     results.append({
         "name": "Cross-user confirmation token isolation",

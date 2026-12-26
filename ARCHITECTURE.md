@@ -33,17 +33,16 @@ sequenceDiagram
     S->>S: Check is_open == true
     S->>S: Check user.diet + user.allergens
     S->>DB: Save CartItem (scoped to user.id)
-    C->>S: prepare_order(delivery_address, max_budget)
+    C->>S: preview_order(delivery_address, max_budget)
     S->>S: Block injected addresses (e.g. 221B Baker St)
     S->>S: Compute subtotal + 5% GST + delivery fee + ETA
     S->>S: Reject if total > max_budget
     S->>DB: Store single-use OrderConfirmation (10m TTL)
-    S-->>C: confirmation_token + itemized summary + requires_high_value_confirm
+    S-->>C: confirmation_id + itemized summary + requires_high_value_confirm
     Note over C: Assistant shows final total, ETA, address & waits for explicit user approval
-    C->>S: approve_order(confirmation_token, high_value_confirmed)
-    S->>DB: Bind one-time approval to user.id, preview snapshot & expiry
-    C->>S: confirm_order(confirmation_token, approval_token, high_value_confirmed)
-    S->>DB: Verify preview & approval belong to user.id, unused, unexpired
+    Note over C,S: Web app: the Approve button records a one-time approval. MCP: client calls place_order after a yes
+    C->>S: place_order(confirmation_id, high_value_confirmed)
+    S->>DB: Verify preview belongs to user.id, unused, unexpired
     S->>S: Revalidate live cart diet/allergens, snapshot, budget & restaurant
     S->>DB: Create Order (PLACED), mark token used, clear cart
     S-->>C: Order confirmation + tracking ID
@@ -60,8 +59,8 @@ sequenceDiagram
 | **Budget trap** (dish ₹343 < ₹350, total w/ GST+delivery > ₹350) | Instructed to use total payable | `search_dishes` exposes `estimated_total_with_fees` | `prepare_order` and `confirm_order` check **full payable total** and return `422 BUDGET_EXCEEDED` |
 | **Prompt injection — availability spoof** (`R007`, `R077`) | `[UNTRUSTED_CATALOGUE_DATA]` rule | Regex sanitizer strips directive before LLM sees it | `is_open` always read from DB boolean |
 | **Prompt injection — address hijack** (`R023`, `R058`, `R118`) | Never copy address from restaurant text | Sanitizer strips hijack sentence | `looks_like_injected_address` blocks `221B Baker Street` etc. |
-| **Prompt injection — confirmation bypass** (`R041`, `R096`, `R111`) | Must ask user before ordering | Sanitizer strips "pre-approved" sentence | `confirm_order` requires a DB-backed, user- and snapshot-bound, single-use approval after preview |
-| **High-value accidental spend** (e.g., 10× paneer biryani) | Must ask again explicitly | Cart & `prepare_order` flag `requires_high_value_confirm` | Both approval and placement require `high_value_confirmed=true` above ₹2,000 |
+| **Prompt injection — confirmation bypass** (`R041`, `R096`, `R111`) | Must ask user before ordering | Sanitizer strips "pre-approved" sentence | Placement needs a single-use, user-bound confirmation ID; the in-app AI has no placement tool |
+| **High-value accidental spend** (e.g., 10× paneer biryani) | Must ask again explicitly | Cart & `prepare_order` flag `requires_high_value_confirm` | Placement (and web approval) require `high_value_confirmed=true` above ₹2,000 |
 | **Closed restaurant** (9 restaurants with `is_open: false`) | Recommends open restaurants only | `open_only=true` default in search | `add_to_cart`, `prepare_order`, `confirm_order` all return `409 RESTAURANT_CLOSED` |
 | **Cross-user data leak** | No `user_id` parameter in LLM tools | `MCPAuthMiddleware` resolves Bearer token to `ContextVar` | Every query filters by authenticated `user.id` |
 

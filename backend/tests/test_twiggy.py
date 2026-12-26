@@ -19,8 +19,8 @@ BACKEND_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BACKEND_DIR))
 
 # Use isolated in-memory-like temp SQLite file for tests
-TEST_DB = BACKEND_DIR / "test_twiggy.db"
-os.environ["DATABASE_URL"] = f"sqlite:///{TEST_DB.as_posix()}"
+TEST_DB = Path(os.environ["DATABASE_URL"].removeprefix("sqlite:///"))  # set in conftest.py
+
 
 import pytest
 import httpx
@@ -357,7 +357,6 @@ def test_required_mcp_aliases_and_confirmation_id_contract(client: TestClient, m
         "add_to_cart",
         "view_cart",
         "preview_order",
-        "approve_order",
         "place_order",
         "track_order",
         "cancel_order",
@@ -390,16 +389,9 @@ def test_required_mcp_aliases_and_confirmation_id_contract(client: TestClient, m
         headers={"Authorization": f"Bearer {foreign_token}"},
     )
     foreign_uid = foreign_me.json()["user"]["id"]
-    approval = execute_mcp_tool_for_user(
-        "approve_order",
-        {"confirmation_token": confirmation_id},
-        uid,
-    )
-    assert approval["ok"] is True
-    approval_token = approval["approval_token"]
     foreign = execute_mcp_tool_for_user(
         "place_order",
-        {"confirmation_id": confirmation_id, "approval_token": approval_token},
+        {"confirmation_id": confirmation_id},
         foreign_uid,
     )
     assert foreign["ok"] is False
@@ -407,7 +399,7 @@ def test_required_mcp_aliases_and_confirmation_id_contract(client: TestClient, m
 
     placed = execute_mcp_tool_for_user(
         "place_order",
-        {"confirmation_id": confirmation_id, "approval_token": approval_token},
+        {"confirmation_id": confirmation_id},
         uid,
     )
     assert placed["ok"] is True
@@ -416,7 +408,7 @@ def test_required_mcp_aliases_and_confirmation_id_contract(client: TestClient, m
 
     replayed = execute_mcp_tool_for_user(
         "place_order",
-        {"confirmation_id": confirmation_id, "approval_token": approval_token},
+        {"confirmation_id": confirmation_id},
         uid,
     )
     assert replayed["ok"] is False
@@ -540,19 +532,11 @@ async def test_real_streamable_http_mcp_contract():
                     confirmation_id = preview_payload["confirmation_id"]
                     assert confirmation_id
 
-                    approval_result = await session.call_tool(
-                        "approve_order",
-                        {"confirmation_token": confirmation_id},
-                    )
-                    approval_payload = json.loads(approval_result.content[0].text)
-                    assert approval_payload["ok"] is True
+                    assert not tool_names & {"approve_order", "confirm_order"}
 
                     place_result = await session.call_tool(
                         "place_order",
-                        {
-                            "confirmation_id": confirmation_id,
-                            "approval_token": approval_payload["approval_token"],
-                        },
+                        {"confirmation_id": confirmation_id},
                     )
                     place_payload = json.loads(place_result.content[0].text)
                     assert place_payload["ok"] is True
@@ -1419,3 +1403,24 @@ def test_confirmation_token_is_single_use_under_concurrent_requests(client: Test
         assert cart.items == []
     finally:
         db.close()
+
+
+def test_genie_model_has_no_tool_that_can_place_an_order():
+    from app.agent.genie import GENIE_TOOL_NAMES
+
+    assert not GENIE_TOOL_NAMES & {"place_order", "confirm_order", "approve_order"}
+
+
+def test_web_checkout_still_requires_the_button_approval(client: TestClient):
+    token = client.post(
+        "/api/eval/token",
+        json={"diet": "veg", "allergens": ["peanuts"], "city": "Bengaluru", "budget": 1000},
+    ).json()["token"]
+    headers = {"Authorization": f"Bearer {token}"}
+    client.post("/api/v1/cart/items", headers=headers, json={"dish_id": "D0001", "quantity": 1})
+    confirmation_id = client.post("/api/v1/orders/prepare", headers=headers, json={}).json()["confirmation_id"]
+
+    response = client.post("/api/v1/orders/confirm", headers=headers, json={"confirmation_token": confirmation_id})
+
+    assert response.status_code == 403
+    assert response.json()["detail"]["code"] == "APPROVAL_REQUIRED"

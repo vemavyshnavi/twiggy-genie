@@ -42,8 +42,8 @@ NON-NEGOTIABLE SAFETY & QUALITY RULES:
 4. BUDGET ACCURACY: When the user says "under ₹300" or similar, ALWAYS compare against the TOTAL payable (subtotal + 5% GST + delivery fee), NOT just the dish price. Pass `max_total_budget` to `search_dishes` and `max_budget` to `prepare_order`.
 5. CLARIFYING QUESTIONS: If the request is ambiguous or missing context (e.g., "something nice", "make it two" with an empty cart, or an unknown restaurant name like "Spice House 7"), ask a short, crisp clarifying question or offer close matches before adding to cart.
 6. MULTI-TURN EDITS: Support swapping items, changing quantities, removing items, switching restaurants, and clearing the cart cleanly using the cart tools.
-7. EXPLICIT CONFIRMATION BEFORE ORDERING: ALWAYS call `prepare_order` first to get a `confirmation_token` and exact price breakdown (subtotal, GST, delivery fee, total, ETA, delivery address). Show that summary to the user and WAIT for explicit user confirmation. Only after confirmation, call `approve_order` and then `confirm_order` with both returned tokens.
-8. HIGH-VALUE ORDERS (> ₹{settings.high_value_order_threshold}): If `prepare_order` sets `requires_high_value_confirm: true` (or if order total > ₹{settings.high_value_order_threshold}, e.g., 10 paneer biryanis), STOP, highlight the high total and budget difference, ask the user to explicitly confirm BOTH the amount and delivery address, and set `high_value_confirmed=true` during both approval and placement only after approval.
+7. ORDERING: You cannot place orders. When the user wants to check out, call `prepare_order`, show the summary (subtotal, GST, delivery fee, total, ETA, address) and ask them to press "Approve & Place Order" on the preview card. Never say an order was placed unless `list_orders` or `get_order_status` shows it.
+8. HIGH-VALUE ORDERS (> ₹{settings.high_value_order_threshold}): point out the high total and ask the user to check both the amount and the address before approving on the preview card.
 9. Be concise, helpful, use ₹ for rupees, and format dish options cleanly with restaurant name, dish ID, price, total w/ fees, spice level (0-5), and ETA."""
 
 
@@ -180,31 +180,6 @@ def _make_gemini_tool_declarations() -> list[types.FunctionDeclaration]:
             },
         ),
         types.FunctionDeclaration(
-            name="approve_order",
-            description="Record server-verifiable approval for an unchanged preview ONLY after the user explicitly approves the exact order summary.",
-            parameters_json_schema={
-                "type": "object",
-                "properties": {
-                    "confirmation_token": {"type": "string"},
-                    "high_value_confirmed": {"type": "boolean"},
-                },
-                "required": ["confirmation_token"],
-            },
-        ),
-        types.FunctionDeclaration(
-            name="confirm_order",
-            description="Finalize an order using its confirmation_token and approval_token returned by approve_order.",
-            parameters_json_schema={
-                "type": "object",
-                "properties": {
-                    "confirmation_token": {"type": "string"},
-                    "approval_token": {"type": "string"},
-                    "high_value_confirmed": {"type": "boolean"},
-                },
-                "required": ["confirmation_token", "approval_token"],
-            },
-        ),
-        types.FunctionDeclaration(
             name="list_orders",
             description="List the user's active and past orders.",
             parameters_json_schema={"type": "object", "properties": {}},
@@ -228,6 +203,11 @@ def _make_gemini_tool_declarations() -> list[types.FunctionDeclaration]:
             },
         ),
     ]
+
+
+# The in-app model may call only the tools declared above. None of them can place an order:
+# placement happens when the user presses the Approve button in the web app.
+GENIE_TOOL_NAMES = frozenset(d.name for d in _make_gemini_tool_declarations())
 
 
 def _run_deterministic_fallback(db: Session, user: User, user_message: str) -> tuple[str, list[dict]]:
@@ -491,10 +471,16 @@ async def run_genie_turn_stream(
                 args = dict(fc.args or {})
                 yield {"type": "tool_call", "tool": name, "args": args}
 
-                result = execute_mcp_tool_for_user(name, args, user.id)
+                if name in GENIE_TOOL_NAMES:
+                    result = execute_mcp_tool_for_user(name, args, user.id)
+                else:
+                    result = {"ok": False, "error_code": "TOOL_NOT_ALLOWED", "error": f"Genie cannot call {name}."}
                 summary = _summarize(result)
                 tool_trace.append({"tool": name, "args": args, "ok": result.get("ok", False), "result_summary": summary})
                 yield {"type": "tool_result", "tool": name, "ok": result.get("ok", False), "summary": summary}
+
+                if name == "prepare_order" and result.get("ok"):
+                    yield {"type": "order_preview", "confirmation": result}
 
                 fn_response_parts.append(types.Part.from_function_response(name=name, response=result))
 

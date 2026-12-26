@@ -153,6 +153,9 @@ export function GenieChatView({
               mode: String(ev.mode || ''),
             },
           ])
+        } else if (ev.type === 'order_preview' && ev.confirmation) {
+          setHighValueChecked(false)
+          setConfirmation(ev.confirmation as OrderConfirmation)
         } else if (ev.type === 'cart_update' && ev.cart) {
           onCartChange(ev.cart as Cart)
         }
