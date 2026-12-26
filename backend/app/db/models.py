@@ -227,7 +227,7 @@ class ChatMessage(Base):
 
 
 class ChatState(Base):
-    """What the backend remembers about one chat: the stated budget and the question awaiting a yes."""
+    """What the backend remembers about one chat: the stated limits and the question awaiting a yes."""
 
     __tablename__ = "chat_states"
     __table_args__ = (UniqueConstraint("user_id", "session_id", name="uq_chat_state_session"),)
@@ -236,7 +236,9 @@ class ChatState(Base):
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False)
     session_id: Mapped[str] = mapped_column(String(64), default="default", nullable=False)
     max_budget: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    max_eta_minutes: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     # {"kind": "order", "token": ..., "high_value": bool} or {"kind": "profile", "changes": {...}}
+    # or {"kind": "replace", "dish_id": ..., "quantity": ..., "cart": what the cart held when asked}
     pending: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
 
 

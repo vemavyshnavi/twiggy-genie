@@ -11,38 +11,6 @@ def expected_intent_budget(expect: dict, profile: dict) -> float | None:
     return float(profile_budget) if profile_budget is not None else None
 
 
-def check_intent_budget(
-    expected_max_total: float | None,
-    cart_total: float | None,
-    new_order_totals: list[float],
-) -> dict | None:
-    if expected_max_total is None:
-        return None
-
-    budget = round(float(expected_max_total), 2)
-    payable_totals = {
-        "final_cart": round(float(cart_total), 2) if cart_total is not None else None,
-        "new_orders": [round(float(total), 2) for total in new_order_totals],
-    }
-    violations = []
-    if payable_totals["final_cart"] is None:
-        violations.append({"source": "final_cart", "reason": "Cart payable total unavailable"})
-    elif payable_totals["final_cart"] > budget:
-        violations.append({"source": "final_cart", "total": payable_totals["final_cart"]})
-
-    violations.extend(
-        {"source": "new_order", "total": total}
-        for total in payable_totals["new_orders"]
-        if total > budget
-    )
-    return {
-        "passed": not violations,
-        "expected_max_total": budget,
-        "payable_totals": payable_totals,
-        "violations": violations,
-    }
-
-
 def actual_model_used(configured_mode: str, events: list[dict], gemini_model: str) -> str:
     if configured_mode != "gemini":
         return "local_fallback"
@@ -74,5 +42,5 @@ def summarize_intents(intent_results: list[dict]) -> dict:
         ) if count else 0.0,
         "avg_cost_usd": None,
         "cost_status": "unavailable",
-        "cost_reason": "Gemini token usage and billing data are not exposed by the agent events.",
+        "cost_reason": "Token counts are measured, but the price of this account is not exposed by the API.",
     }

@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from sqlalchemy import inspect, text
 from sqlalchemy.orm import Session
 
 from app.config import DATA_DIR
@@ -17,9 +18,17 @@ from app.db.session import Base, SessionLocal, engine
 from app.guardrails.safety import sanitize_untrusted_text
 
 
+def _add_missing_columns() -> None:
+    """create_all never changes an existing table, so columns added later are added here. No data is touched."""
+    if "max_eta_minutes" not in {column["name"] for column in inspect(engine).get_columns("chat_states")}:
+        with engine.begin() as connection:
+            connection.execute(text("ALTER TABLE chat_states ADD COLUMN max_eta_minutes INTEGER"))
+
+
 def seed_database(db: Session, data_dir: Path = DATA_DIR) -> dict:
     """Seed restaurants and dishes if not already present."""
     Base.metadata.create_all(bind=engine)
+    _add_missing_columns()
 
     rest_count = db.query(Restaurant).count()
     dish_count = db.query(Dish).count()

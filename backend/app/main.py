@@ -14,6 +14,22 @@ from app.mcp_server import create_mcp_asgi_app, mcp
 from app.routers import auth, chat, commerce, evals
 
 
+class McpPathMiddleware:
+    """Serve /mcp and /mcp/ the same way.
+
+    A mounted app answers /mcp with a redirect to /mcp/. MCP clients may not resend a POST after a
+    redirect, and behind an HTTPS proxy the redirect can point to http://.
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http" and scope["path"] == "/mcp":
+            scope = {**scope, "path": "/mcp/", "raw_path": b"/mcp/"}
+        await self.app(scope, receive, send)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     # Zero-config startup: automatically create schema & seed dataset on first launch!
@@ -43,6 +59,8 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+app.add_middleware(McpPathMiddleware)
 
 app.include_router(auth.router)
 app.include_router(commerce.router)

@@ -321,16 +321,20 @@ def get_menu(
             continue
         if max_price is not None and d.price > float(max_price):
             continue
-        filtered.append(
-            serialize_dish(
-                d,
-                restaurant=rest,
-                user_lat=user_lat,
-                user_lng=user_lng,
-                user_diet=user.diet if user else None,
-                user_allergens=user.allergens if user else None,
-            )
+        item = serialize_dish(
+            d,
+            restaurant=rest,
+            user_lat=user_lat,
+            user_lng=user_lng,
+            user_diet=user.diet if user else None,
+            user_allergens=user.allergens if user else None,
         )
+        if user:  # the menu price alone hides GST and delivery
+            pricing = calculate_pricing(d.price, item["distance_km"])
+            item["estimated_total_with_fees"] = pricing["total"]
+            item["estimated_gst"] = pricing["gst"]
+            item["estimated_delivery_fee"] = pricing["delivery_fee"]
+        filtered.append(item)
 
     if rest.has_injection and wrap_data:
         _log_audit(
@@ -467,6 +471,47 @@ def _applicable_budget(
     if requested_budget is not None and float(requested_budget) > 0:
         limits.append(float(requested_budget))
     return min(limits) if limits else None
+
+
+def _require_fast_enough(
+    db: Session, user: User, eta_minutes: int, requested_limit: Optional[int], source: str, action: str
+) -> None:
+    """Refuse a delivery slower than the requested limit or, outside MCP, any limit stated in the web chat."""
+    limits = [int(requested_limit)] if requested_limit is not None and int(requested_limit) > 0 else []
+    if source != "mcp":  # an external assistant has its own conversation
+        limits.extend(
+            row[0]
+            for row in db.query(ChatState.max_eta_minutes).filter(
+                ChatState.user_id == user.id, ChatState.max_eta_minutes.is_not(None)
+            )
+        )
+    if not limits or eta_minutes <= min(limits):
+        return
+    limit = min(limits)
+    details = {"eta_minutes": eta_minutes, "max_eta_minutes": limit}
+    _log_audit(
+        db,
+        event_type="slow_delivery_blocked",
+        severity="blocked",
+        source=source,
+        user_id=user.id,
+        message=f"Blocked {action}: delivery takes {eta_minutes} minutes, the limit is {limit}.",
+        details=details,
+    )
+    raise CommerceError(
+        f"Delivery would take about {eta_minutes} minutes, over your limit of {limit} minutes. "
+        "To change the limit, state a new one in the chat.",
+        code="DELIVERY_TOO_SLOW",
+        status_code=422,
+        details=details,
+    )
+
+
+def _clear_chat_limits(db: Session, user: User) -> None:
+    """A budget or delivery time stated in chat is for one order. The caller commits."""
+    db.query(ChatState).filter(ChatState.user_id == user.id).update(
+        {ChatState.max_budget: None, ChatState.max_eta_minutes: None}, synchronize_session="fetch"
+    )
 
 
 def _check_checkout_budget(
@@ -692,6 +737,7 @@ def _validate_confirmation_context(
         requested_budget=conf.max_budget,
         event_type="budget_changed_at_confirmation",
     )
+    _require_fast_enough(db, user, current_cart["eta_minutes"], None, source, "order confirmation")
 
     prepared_pricing = {
         "subtotal": conf.subtotal,
@@ -832,6 +878,7 @@ def add_to_cart(
     dish_id: str,
     quantity: int = 1,
     replace_cart_if_different_restaurant: bool = False,
+    max_eta_minutes: Optional[int] = None,
     source: str = "api",
 ) -> dict:
     if quantity < 1 or quantity > 50:
@@ -874,6 +921,11 @@ def add_to_cart(
     _require_same_city(db, user, rest, source, "add_to_cart")
 
     cart = get_or_create_cart(db, user)
+    # One order arrives together, so the slowest dish kept in the cart counts.
+    kept = [item.dish.prep_minutes for item in cart.items] if cart.restaurant_id == rest.id else []
+    eta = calculate_eta_minutes(max([10, dish.prep_minutes, *kept]), rest.lat, rest.lng, user.lat, user.lng)
+    _require_fast_enough(db, user, eta["eta_minutes"], max_eta_minutes, source, "add_to_cart")
+
     if cart.restaurant_id and cart.restaurant_id != rest.id and cart.items:
         if not replace_cart_if_different_restaurant:
             old_name = cart.restaurant.name if cart.restaurant else cart.restaurant_id
@@ -964,6 +1016,7 @@ def prepare_order(
     user: User,
     delivery_address: Optional[str] = None,
     max_budget: Optional[float] = None,
+    max_eta_minutes: Optional[int] = None,
     source: str = "api",
 ) -> dict:
     """Validate cart and issue a single-use DB-backed confirmation token.
@@ -980,6 +1033,7 @@ def prepare_order(
     _require_open(db, user, rest, source, "prepare_order")
     _require_same_city(db, user, rest, source, "prepare_order")
     _validate_cart_safety(db, user, cart_data["items"], source, "prepare_order")
+    _require_fast_enough(db, user, cart_data["eta_minutes"], max_eta_minutes, source, "prepare_order")
 
     address = (delivery_address or user.address_label).strip()
     if looks_like_injected_address(address):
@@ -1264,6 +1318,8 @@ def confirm_order(
     cart = get_or_create_cart(db, user)
     db.query(CartItem).filter(CartItem.cart_id == cart.id).delete()
     cart.restaurant_id = None
+    if source != "mcp":
+        _clear_chat_limits(db, user)
 
     db.commit()
     _log_audit(

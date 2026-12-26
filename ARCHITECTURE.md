@@ -64,6 +64,8 @@ sequenceDiagram
 | **Closed restaurant** (`is_open: false`, or outside opening hours when `ENFORCE_OPENING_HOURS=true`) | Recommends open restaurants only | `open_only=true` default in search | Adding, previewing and placing all return `409 RESTAURANT_CLOSED` |
 | **Restaurant in another city** | Searches the user's city by default | Cart shows a warning | Adding, previewing and placing all return `409 OUT_OF_DELIVERY_AREA` |
 | **AI changes diet or allergens** | Told to propose only | The server shows old and new values | Saved only after the user's own yes, read by server code |
+| **Slow delivery** (over the time stated in chat) | Told the limit | Search only returns dishes within it | Adding, previewing and approving return `422 DELIVERY_TOO_SLOW` |
+| **Invented dish, ID, price or ETA** | Writes only `[[D0001]]` markers | Server fills in the details | Each line is checked against tool results; a mismatch is replaced by a server-written reply |
 | **Cross-user data leak** | No `user_id` parameter in LLM tools | `MCPAuthMiddleware` resolves Bearer token to `ContextVar` | Every query filters by authenticated `user.id` |
 
 ---

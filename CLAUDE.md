@@ -24,8 +24,15 @@ A new field in a tool result must also be added there, or MCP clients will not s
 
 - **Yes in chat** (`agent/intent.py`, `_answer_pending` in `agent/genie.py`): a clear yes counts only as the very next
   message after a shown preview. It uses the same approve and confirm steps as the button. Above ₹2,000 it needs two.
-- **Budget stated in chat** is stored in `chat_states` and enforced in chat and web checkout. The strictest budget
-  wins. It is cleared after a chat order or when the chat is cleared. External MCP clients pass their own `max_budget`.
+- **Budget and delivery time stated in chat** are stored in `chat_states`. The budget is enforced in search and
+  checkout, the time limit in search, add and checkout, in chat and on the web pages. The strictest wins. Both are
+  cleared after an order or when the chat is cleared. External MCP clients pass their own `max_budget` and
+  `max_eta_minutes`. If the limits leave no dish, the server asks which one to relax (`_relax_question`).
+- **Dish details in replies** (`agent/grounding.py`): the model writes `[[D0001]]` and the server fills in name, ID,
+  price and time. If anything the model typed does not match a tool result, the server writes the reply instead.
+- **Replacing a cart from another restaurant**: the model cannot set the flag, or empty the cart unless the user's
+  words ask for it. The server asks, and only a yes as the very next message replaces an unchanged cart. MCP clients
+  are refused by default and replace only with `replace_cart_if_different_restaurant=true`.
 - **Diet, allergens and saved budget**: the in-app AI can only propose a change; the user's yes saves it.
 - **Closed restaurants** (`services/hours.py`): `is_open: false` is always refused. Opening hours, in India time, count
   only with `ENFORCE_OPENING_HOURS=true`. Default off, because the official tests may order D0001 at night.
@@ -62,11 +69,10 @@ Opening hours, other-city orders, manual advancing and AI profile changes. Tests
 
 ### 5. Honest evaluation (`evals/run_evals.py`, `evals/metrics.py`)
 
-- Today many intents pass with an empty cart. Judge from the stored cart, preview and orders.
-- A fulfillable request must produce a suitable cart; an impossible one a clear refusal and no order.
-- Add multi-turn, Hinglish and adversarial cases not used while tuning.
-- Report real mode, model, success, violations, tool calls, latency, cost. Publish failures.
-  Done when: a real Gemini run against the live app is in `README.md`.
+- Done: `evals/judge.py` decides from the stored cart, previews and orders. A request that can be fulfilled needs a
+  suitable cart, an impossible one an empty cart and a clear refusal. The run uses a temporary database and paces Gemini.
+- To do: add multi-turn, Hinglish and adversarial cases not used while tuning. Run against the live app.
+- Never change the judge or the follow-up messages to raise the score. Publish failures.
 
 ### 6. Product polish (only after 1-5)
 

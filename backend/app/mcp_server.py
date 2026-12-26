@@ -246,10 +246,15 @@ def add_to_cart(
     dish_id: str,
     quantity: int = 1,
     replace_cart_if_different_restaurant: bool = False,
+    max_eta_minutes: Optional[int] = None,
 ) -> CartResult:
     """Add a dish (e.g. dish_id='D0001') to the user's cart.
 
     Enforces closed-restaurant blocking, user allergen exclusion, and dietary restrictions.
+    A cart holds one restaurant. A dish from another one is refused with RESTAURANT_CONFLICT and the cart
+    is kept. replace_cart_if_different_restaurant=true deletes the current cart first: ask the user before
+    setting it, and set it only after they agree.
+    With max_eta_minutes, a dish that would make the delivery slower than that is refused.
     """
     return _with_user_db(
         lambda db, user: {
@@ -259,6 +264,7 @@ def add_to_cart(
                 dish_id=dish_id,
                 quantity=quantity,
                 replace_cart_if_different_restaurant=replace_cart_if_different_restaurant,
+                max_eta_minutes=max_eta_minutes,
                 source="mcp",
             )
         }
@@ -289,8 +295,9 @@ def clear_cart() -> CartResult:
 def prepare_order(
     delivery_address: Optional[str] = None,
     max_budget: Optional[float] = None,
+    max_eta_minutes: Optional[int] = None,
 ) -> PreviewResult:
-    """Step 1 of checkout: validate cart safety, open status, budget (total incl. GST+delivery), and return a single-use confirmation_token.
+    """Step 1 of checkout: validate cart safety, open status, budget (total incl. GST+delivery), delivery time, and return a single-use confirmation_token.
 
     Show the itemized summary, total payable, ETA, and delivery address. Wait for an explicit yes before place_order.
     """
@@ -300,6 +307,7 @@ def prepare_order(
             user=user,
             delivery_address=delivery_address,
             max_budget=max_budget,
+            max_eta_minutes=max_eta_minutes,
             source="mcp",
         )
     )
@@ -335,9 +343,12 @@ def view_cart() -> CartResult:
 def preview_order(
     delivery_address: Optional[str] = None,
     max_budget: Optional[float] = None,
+    max_eta_minutes: Optional[int] = None,
 ) -> PreviewResult:
     """Compatibility name for prepare_order; return a confirmation_id for the next step."""
-    return prepare_order(delivery_address=delivery_address, max_budget=max_budget)
+    return prepare_order(
+        delivery_address=delivery_address, max_budget=max_budget, max_eta_minutes=max_eta_minutes
+    )
 
 
 @mcp.tool()

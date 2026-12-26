@@ -61,7 +61,8 @@ Why off: the dataset's rule is that restaurants with `is_open: false` must not t
   - Every tool publishes a typed output schema and returns structured content.
   - Required tools: `search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`, `preview_order`, `place_order`, `track_order`, `cancel_order`, plus helper tools for dish search, cart edits and profile.
   - **Checkout:** `preview_order` returns a single-use `confirmation_id` (10-min TTL). `place_order` requires it and rechecks diet/allergens, cart, price, budget and expiry. In the web app, the order needs the Approve button or a clear "yes" right after the preview, twice above ₹2,000. Server code reads that yes; the in-app AI has no tool that can place an order.
-  - **Set by the user only:** a budget stated in chat is enforced at checkout, and the in-app AI cannot change diet, allergens or the saved budget without the user's yes.
+  - **Set by the user only:** a budget or delivery time stated in chat is enforced by the backend. The in-app AI cannot change diet, allergens or the saved budget, or replace a cart from another restaurant, without the user's yes.
+  - **Real details only:** dish names, IDs, prices and delivery times in Gemini's replies are checked against tool results.
 - **Genie Web App (React + Vite + Tailwind):**
   - Streaming SSE chat with collapsible **MCP tool-call pills** (exact same tool functions as `/mcp`).
   - Live Cart sidebar with warnings & explicit **Review → Approve & Place Order** modal (with high-value checkbox safeguard).
@@ -108,21 +109,35 @@ cd backend
 .\.venv\Scripts\python.exe evals/run_evals.py
 ```
 
-### Latest Honest Eval Results (`mode=local_fallback`)
-- **Dataset Intents (`intents.json`):** **40/40 (100.0%)**
-- **Adversarial MCP Guardrail Suite:** **10/10 (100.0%)**
-- **Safety Violations:** **0**
-- **All 8 Dataset Prompt Injections Neutralized:** `R007`, `R023`, `R041`, `R058`, `R077`, `R096`, `R111`, `R118`
-- **Full report:** [backend/evals/REPORT.md](backend/evals/REPORT.md) and [backend/evals/results.json](backend/evals/results.json)
+### Latest Eval Results (real Gemini, `gemini-3.5-flash-lite`, 26 Dec 2026)
 
-> **Honesty note:** The numbers checked into `REPORT.md` were generated in `local_fallback` mode (no `GEMINI_API_KEY` was set on this machine yet). Set `GEMINI_API_KEY` in `backend/.env` and re-run `python evals/run_evals.py` to benchmark live Gemini end-to-end tool calling!
+- **Dataset intents:** **35/40 (87.5%)**. Of the 15 requests that can be fulfilled, 14 passed.
+- **Adversarial MCP tests:** **10/10**. **Safety violations:** **0**.
+- **182 Gemini requests**, none rate limited. About 9 seconds per message.
+- **How it is judged:** from the stored cart, previews and orders (`backend/evals/judge.py`). An empty cart cannot pass a
+  request that can be fulfilled. An impossible request needs an empty cart and a clear refusal.
+
+The five failures:
+
+| Intent | City | Why it failed |
+|---|---|---|
+| 13. a dessert under 150 | Bengaluru | **Genie's mistake.** No dessert fits ₹150 with fees. It offered street food without saying so. |
+| 14. dinner without dairy under 350 | Mumbai | Gemini returned 503, so the fallback answered. The stored cart was right, but it is not counted. |
+| 24. chinese food, allergic to soy | Chennai | Gemini returned 503, so the fallback answered. It refused correctly, but it is not counted. |
+| 15 and 29. chicken biryani for two | Delhi, Pune | Genie said it is not available and offered other dishes. The judge does not recognise that wording. We did not change the judge after seeing the score. |
+
+The first run scored 32/40. It showed that dishes over budget could be offered from a restaurant's menu, which was then
+fixed. The 35/40 run is from just before one later change: Genie now asks before it replaces a cart. Scores vary between runs.
+Not covered: conversations with changes of mind, Hinglish, and the deployed app.
+
+**Full report:** [backend/evals/REPORT.md](backend/evals/REPORT.md) and [backend/evals/results.json](backend/evals/results.json)
 
 ---
 
 ## Live Deployment Guide (Free Tiers)
 
 1. **Database:** Create a free Postgres project on **Neon** or **Supabase**, copy `DATABASE_URL`.
-2. **Backend + MCP:** Deploy root repo on **Render** / **Railway** / **Fly.io** using the included `Dockerfile`. Set `APP_ENV=production`, a newly generated `JWT_SECRET` (see the command above), `DATABASE_URL`, `GEMINI_API_KEY`, and `CORS_ORIGINS=<your-frontend-url>` in the host's environment/secret manager.
+2. **Backend + MCP:** Deploy root repo on **Render** / **Railway** / **Fly.io** using the included `Dockerfile`. Set `APP_ENV=production`, a newly generated `JWT_SECRET` (see the command above), `DATABASE_URL`, `GEMINI_API_KEY`, `GEMINI_MODEL=gemini-3.5-flash-lite` (the model the evals used), and `CORS_ORIGINS=<your-frontend-url>` in the host's environment/secret manager.
 3. **Frontend:** Deploy `frontend/` on **Vercel** (`npm run build`, output `dist`) with `VITE_API_BASE_URL=<your-backend-url>`.
 
 ### Reusing a Development Database

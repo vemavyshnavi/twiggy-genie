@@ -139,7 +139,7 @@ export function ProfileMcpView({ user, onUserUpdate }: { user: User; onUserUpdat
         </div>
 
         <div>
-          <label className="mb-1 block text-xs font-semibold text-slate-600">Saved Budget Warning (₹, optional)</label>
+          <label className="mb-1 block text-xs font-semibold text-slate-600">Saved Budget Limit (₹ total per order, optional)</label>
           <input
             type="number"
             min={0}

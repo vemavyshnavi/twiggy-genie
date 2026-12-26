@@ -263,3 +263,22 @@ def test_orders_from_another_city_are_refused(client):
 
 def test_orders_cannot_be_advanced_by_hand(client):
     assert not [route for route in client.get("/openapi.json").json()["paths"] if "advance" in route]
+
+
+@pytest.mark.parametrize("path", ["/mcp", "/mcp/"])
+def test_mcp_post_needs_no_redirect_behind_an_https_proxy(live_server, path):
+    body = {"diet": "veg", "allergens": [], "city": "Bengaluru"}
+    token = httpx.post(f"{live_server}/api/eval/token", json=body).json()["token"]
+    # What Render's proxy sends: HTTPS outside, plain HTTP inside.
+    headers = {
+        "Host": "twiggy.onrender.com",
+        "X-Forwarded-Proto": "https",
+        "Accept": "application/json, text/event-stream",
+    }
+    request = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+
+    assert httpx.post(live_server + path, headers=headers, json=request).status_code == 401
+    headers["Authorization"] = f"Bearer {token}"
+    response = httpx.post(live_server + path, headers=headers, json=request, follow_redirects=False)
+    assert response.status_code == 200
+    assert "place_order" in {tool["name"] for tool in response.json()["result"]["tools"]}

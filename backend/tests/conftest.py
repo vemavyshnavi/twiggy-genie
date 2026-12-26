@@ -32,8 +32,11 @@ def evening_in_india(monkeypatch):
 
 
 @pytest.fixture
-def live_server():
-    """The whole app in its own process, for tests that use a real MCP client over HTTP."""
+def live_server(tmp_path):
+    """The whole app in its own process, for tests that use a real MCP client over HTTP.
+
+    It has its own database. Stopping it while this process opened the same SQLite file gave "disk I/O error".
+    """
     with socket.create_server(("127.0.0.1", 0)) as sock:
         port = sock.getsockname()[1]
     start = (
@@ -43,7 +46,8 @@ def live_server():
     )
     with tempfile.TemporaryFile() as log:
         process = subprocess.Popen(
-            [sys.executable, "-c", start], cwd=BACKEND_DIR, stdout=subprocess.DEVNULL, stderr=log
+            [sys.executable, "-c", start], cwd=BACKEND_DIR, stdout=subprocess.DEVNULL, stderr=log,
+            env={**os.environ, "DATABASE_URL": f"sqlite:///{(tmp_path / 'server.db').as_posix()}"},
         )
         base_url = f"http://127.0.0.1:{port}"
         try:

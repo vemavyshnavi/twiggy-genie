@@ -16,18 +16,20 @@ _ORDER_ACTION = (
     r"|(?:place|order) it|place (?:the |this |my )?order)"
 )
 _PROFILE_ACTION = r"(?:go ahead|(?:i )?confirm(?: it)?|confirmed|(?:change|update|save) it)"
+_REPLACE_ACTION = r"(?:go ahead|(?:i )?confirm(?: it)?|confirmed|(?:replace|switch|change) it|(?:replace|switch) (?:the |my )?cart)"
+_ACTIONS = {"order": _ORDER_ACTION, "profile": _PROFILE_ACTION, "replace": _REPLACE_ACTION}
 _POLITE = r"(?: (?:please|now|thanks|thank you))*"
 _NO = r"(?:no|nope|nah|nahi|no thanks|no thank you|cancel|cancel it|stop|don't|do not|not now|don't (?:place|order|change) it)"
 _UNCLEAR = r"(?:ok|okay|k|sure|fine|good|great|cool|hmm|alright|all right)"
 
 
-def read_answer(message: str, about: Literal["order", "profile"]) -> Optional[Answer]:
-    """Read a reply to "place this order?" or "change your profile?". None means it is about something else."""
+def read_answer(message: str, about: Literal["order", "profile", "replace"]) -> Optional[Answer]:
+    """Read a reply to "place this order?", "change your profile?" or "replace your cart?". None means it is about something else."""
     if "?" in message:
         return None
     text = re.sub(r"[^\w\s']", " ", message.lower().replace("’", "'"))
     text = re.sub(r"\s+", " ", text).strip()
-    action = _ORDER_ACTION if about == "order" else _PROFILE_ACTION
+    action = _ACTIONS[about]
     if re.fullmatch(rf"(?:please )?(?:{_YES}(?: (?:please |and )?{action})?|{action}){_POLITE}", text):
         return "yes"
     if re.fullmatch(rf"{_NO}{_POLITE}", text):
@@ -35,6 +37,17 @@ def read_answer(message: str, about: Literal["order", "profile"]) -> Optional[An
     if re.fullmatch(rf"{_UNCLEAR}{_POLITE}", text):
         return "unclear"
     return None
+
+
+_REMOVING = re.compile(
+    r"\b(?:clear|empty|remove|delete|discard|start (?:over|again|fresh)|get rid|take (?:it |that |the \w+ )?(?:out|off)"
+    r"|hata|hatao|khali)\b"
+)
+
+
+def asks_to_remove(message: str) -> bool:
+    """True if the user's own words ask to take something out of the cart."""
+    return bool(_REMOVING.search(message.lower().replace("’", "'")))
 
 
 _NOT_MONEY = (
@@ -56,7 +69,7 @@ _LIMIT_AFTER = r"\s*(?:ka |total |rupees )?(?:budget|max(?:imum)?|or less|tak|se
 _BUDGET = [re.compile(_LIMIT_BEFORE + _AMOUNT), re.compile(_AMOUNT + _LIMIT_AFTER)]
 _NO_BUDGET = re.compile(
     r"\b(?:no|ignore|forget|remove|drop|clear)\b(?: \w+){0,3} budget\b|\bno (?:price |spending )?limit\b"
-    r"|\bbudget (?:does not|doesn't) matter\b"
+    r"|\bbudget (?:does not|doesn't) matter\b|\b(?:relax|raise|increase) (?:the |my )?budget\b"
 )
 _SMALLEST_PLAIN_BUDGET = 50  # "under 30" without a currency is more likely minutes than rupees
 
@@ -73,3 +86,44 @@ def read_budget(message: str) -> Optional[float]:
     if found:
         return max(found)[1]  # the last one stated wins: "under 500, no, under 400"
     return 0.0 if _NO_BUDGET.search(text) else None
+
+
+_ONE_TIME = r"(?:\d{1,3}(?:\.\d)?|half an|an|one|two)"
+_TIME = (
+    rf"(?:\d{{1,3}}\s*(?:-|–|to)\s*)?(?P<number>{_ONE_TIME})\s*-?\s*"
+    r"(?P<unit>m|mins?|minutes?|h|hrs?|hours?)\b(?!\s*(?:ago|walk|drive))"
+)
+_TIME_BEFORE = (
+    r"\b(?:in|under|below|less than|within|up ?to|by|max(?:imum)?|at most|(?:not|no) more than|allow|accept|wait"
+    r"|make it|(?:relax|raise|increase|change|extend)(?: \w+){0,4} to|time(?: limit)?(?: is| of)?)"
+    r"\s*:?\s*(?:about |around |the next )?"
+)
+_TIME_AFTER = (
+    r"\s*(?:or less|or faster|max(?:imum)?|delivery|limit|tak|se kam|ke andar|mein|me"
+    r"|(?:is |are )?(?:fine|ok|okay|works|good))\b"
+)
+_TIME_LIMIT = [
+    re.compile(_TIME_BEFORE + _TIME),
+    re.compile(r"(?<![\w.])" + _TIME + _TIME_AFTER),
+    re.compile(r"^\W*" + _TIME + r"\W*$"),  # a bare "40 minutes" answers "which limit should I relax?"
+]
+_NO_TIME_LIMIT = re.compile(
+    r"\b(?:no|ignore|forget|remove|drop|clear|relax)\b(?: \w+){0,3} (?:time|eta)\b|\bno (?:rush|hurry)\b"
+    r"|\btime (?:does not|doesn't) matter\b"
+)
+_NUMBER_WORDS = {"half an": 0.5, "an": 1, "one": 1, "two": 2}
+
+
+def read_time_limit(message: str) -> Optional[int]:
+    """Longest delivery time in minutes stated in a chat message. 0 means "no limit"; None means not mentioned."""
+    text = message.lower().replace("’", "'")
+    found = []
+    for pattern in _TIME_LIMIT:
+        for match in pattern.finditer(text):
+            number = _NUMBER_WORDS.get(match["number"]) or float(match["number"])
+            minutes = round(number * (60 if match["unit"].startswith("h") else 1))
+            if minutes > 0:
+                found.append((match.end("unit"), minutes))
+    if found:
+        return max(found)[1]  # the last one stated wins
+    return 0 if _NO_TIME_LIMIT.search(text) else None

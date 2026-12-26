@@ -11,10 +11,11 @@ from google.genai import types
 from app.agent import genie
 from app.agent.intent import read_answer, read_budget
 from app.config import settings
-from app.db.models import OrderConfirmation
+from app.db.models import Dish, OrderConfirmation
 from app.db.seed import seed_database
 from app.db.session import SessionLocal, engine
 from app.main import app
+from app.mcp_server import MCP_TOOL_REGISTRY, execute_mcp_tool_for_user
 
 ADD_DOSA = ("add_to_cart", {"dish_id": "D0001", "quantity": 1})  # ₹433.87 in total
 CHECK_OUT = ("prepare_order", {})
@@ -250,3 +251,88 @@ def test_ai_profile_change_is_dropped_without_a_yes(chat, reply):
     chat.say(reply, *([] if reply == "no" else ["What would you like?"]))
     chat.say("yes", "Yes what?")
     assert chat.get("/auth/me")["user"]["diet"] == "veg"
+
+
+# --- Only the user's yes replaces a cart from another restaurant ---
+
+
+@pytest.fixture
+def other_dish(chat) -> str:
+    """The chat's cart holds a dosa from R001. This dish is from another restaurant."""
+    chat.client.post("/api/v1/cart/items", headers=chat.headers, json={"dish_id": "D0001"})
+    params = {"city": "Bengaluru", "diet": "veg", "exclude_allergens": "peanut", "limit": 50}
+    dishes = chat.client.get("/api/v1/dishes/search", params=params).json()["dishes"]
+    return next(d["id"] for d in dishes if d["restaurant_id"] != "R001")
+
+
+def cart_of(chat) -> list:
+    return [(i["dish_id"], i["quantity"]) for i in chat.get("/cart")["items"]]
+
+
+def test_the_model_cannot_replace_the_cart(chat, other_dish):
+    forced = ("add_to_cart", {"dish_id": other_dish, "replace_cart_if_different_restaurant": True})
+    # It tries the flag, then tries to get around the refusal by emptying the cart first.
+    steps = [forced, ("clear_cart", {}), ("remove_from_cart", {"dish_id": "D0001"}), forced]
+    reply = chat.say("yes 2nd one", *steps, "Done, I switched your cart!")["message"]["content"]
+    assert cart_of(chat) == [("D0001", 1)]
+    assert "Reply **yes** to replace your cart" in reply and other_dish in reply and "Done" not in reply
+    declared = next(d for d in genie._make_gemini_tool_declarations() if d.name == "add_to_cart")
+    assert "replace" not in str(declared.parameters_json_schema)
+
+
+@pytest.mark.parametrize(
+    "empty_it",
+    [("clear_cart", {}), ("remove_from_cart", {"dish_id": "d0001"}), ("update_cart_item", {"dish_id": "D0001", "quantity": 0})],
+)
+def test_the_model_cannot_empty_the_cart_first(chat, other_dish, empty_it):
+    chat.say("yes 2nd one", empty_it, ("add_to_cart", {"dish_id": other_dish}), "Done")
+    assert cart_of(chat) == [("D0001", 1)]
+
+
+def test_the_user_can_still_ask_to_clear_the_cart(chat, other_dish):
+    chat.say("clear my cart and add that one", ("clear_cart", {}), ("add_to_cart", {"dish_id": other_dish}), "Done")
+    assert cart_of(chat) == [(other_dish, 1)]
+
+
+def test_yes_replaces_the_cart_with_exactly_the_dish_asked_about(chat, other_dish):
+    chat.say("two of those", ("add_to_cart", {"dish_id": other_dish, "quantity": 2}), "Done")
+    assert "Your cart now has 2×" in chat.say("yes")["message"]["content"]
+    assert cart_of(chat) == [(other_dish, 2)]
+    assert chat.orders == []
+
+
+def test_no_keeps_the_cart_and_a_later_yes_does_not_count(chat, other_dish):
+    chat.say("that one", ("add_to_cart", {"dish_id": other_dish}), "Done")
+    assert "stays as it is" in chat.say("no")["message"]["content"]
+    chat.say("yes", "Yes what?")
+    assert cart_of(chat) == [("D0001", 1)]
+
+
+def test_yes_does_not_replace_a_cart_that_changed(chat, other_dish):
+    chat.say("that one", ("add_to_cart", {"dish_id": other_dish}), "Done")
+    chat.client.patch("/api/v1/cart/items/D0001", headers=chat.headers, json={"quantity": 3})
+    assert "did not replace" in chat.say("yes")["message"]["content"]
+    assert cart_of(chat) == [("D0001", 3)]
+
+
+def test_yes_still_checks_the_dish_before_replacing(chat, other_dish):
+    chat.say("that one", ("add_to_cart", {"dish_id": other_dish}), "Done")
+    with SessionLocal() as db:
+        db.get(Dish, other_dish).restaurant.is_open = False
+        db.commit()
+    try:
+        assert "closed" in chat.say("yes")["message"]["content"]
+    finally:
+        with SessionLocal() as db:
+            db.get(Dish, other_dish).restaurant.is_open = True
+            db.commit()
+    assert cart_of(chat) == [("D0001", 1)]
+
+
+def test_mcp_refuses_a_conflict_unless_the_client_sets_the_flag(chat, other_dish):
+    user_id = chat.get("/auth/me")["user"]["id"]
+    refused = execute_mcp_tool_for_user("add_to_cart", {"dish_id": other_dish}, user_id)
+    assert refused["error_code"] == "RESTAURANT_CONFLICT" and cart_of(chat) == [("D0001", 1)]
+    args = {"dish_id": other_dish, "replace_cart_if_different_restaurant": True}
+    assert execute_mcp_tool_for_user("add_to_cart", args, user_id)["ok"] and cart_of(chat) == [(other_dish, 1)]
+    assert "ask the user before" in " ".join(MCP_TOOL_REGISTRY["add_to_cart"].__doc__.split())
