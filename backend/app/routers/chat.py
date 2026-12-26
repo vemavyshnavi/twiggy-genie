@@ -71,8 +71,15 @@ def clear_chat_history(
 
 
 @router.post("/stream")
-async def chat_stream(payload: ChatRequest, user: User = Depends(get_current_user)):
+async def chat_stream(
+    payload: ChatRequest,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     user_id = user.id
+    # FastAPI keeps this session until the stream ends. Release its connection now, or a few
+    # chats waiting for Gemini would use up the pool and freeze the app for everyone.
+    db.close()
 
     async def event_gen():
         db = SessionLocal()

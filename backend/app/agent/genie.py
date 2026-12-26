@@ -8,6 +8,7 @@ so the repo stays demoable out-of-the-box on any laptop!
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from typing import Any, AsyncGenerator, Optional
@@ -20,6 +21,9 @@ from app.config import settings
 from app.db.models import ChatMessage, User
 from app.mcp_server import execute_mcp_tool_for_user
 from app.services import commerce
+
+# Longest wait for one Gemini request, including the SDK's own retries.
+GEMINI_TIMEOUT_SECONDS = 30.0
 
 
 def _build_system_prompt(user: User) -> str:
@@ -209,6 +213,12 @@ def _make_gemini_tool_declarations() -> list[types.FunctionDeclaration]:
 # placement happens when the user presses the Approve button in the web app.
 GENIE_TOOL_NAMES = frozenset(d.name for d in _make_gemini_tool_declarations())
 
+# Once one of these has succeeded, a Gemini failure must not trigger the fallback: it re-reads the
+# user's message from scratch and could repeat or undo the change.
+STATE_CHANGING_TOOLS = frozenset(
+    {"update_user_preferences", "add_to_cart", "update_cart_item", "remove_from_cart", "clear_cart", "cancel_order"}
+)
+
 
 def _run_deterministic_fallback(db: Session, user: User, user_message: str) -> tuple[str, list[dict]]:
     """Smart offline fallback so demos & evals stay functional even without GEMINI_API_KEY."""
@@ -392,6 +402,20 @@ def _summarize(res: dict) -> dict:
     return summary
 
 
+def _reply_after_partial_turn(cart: dict, tool_trace: list[dict]) -> str:
+    """Say what is already done when Gemini fails after changing something."""
+    done = ", ".join(f"`{t['tool']}`" for t in tool_trace if t["ok"] and t["tool"] in STATE_CHANGING_TOOLS)
+    if cart["items"]:
+        items = ", ".join(f"{i['quantity']}× {i['name']}" for i in cart["items"])
+        cart_line = f"Your cart now has {items}. Total payable: **₹{cart['total']:.2f}**."
+    else:
+        cart_line = "Your cart is empty."
+    return (
+        f"I lost the connection before finishing, but these steps are already done: {done}.\n\n{cart_line}\n\n"
+        "Please check this before asking again, so nothing is done twice."
+    )
+
+
 async def run_genie_turn_stream(
     db: Session,
     user: User,
@@ -448,12 +472,19 @@ async def run_genie_turn_stream(
     final_text = ""
     max_steps = 8
 
+    # Give the database connection back to the pool while waiting for Gemini.
+    user_id = user.id
+    db.commit()
+
     try:
         for _ in range(max_steps):
-            response = client.models.generate_content(
-                model=settings.gemini_model,
-                contents=contents,
-                config=gen_config,
+            response = await asyncio.wait_for(
+                client.aio.models.generate_content(
+                    model=settings.gemini_model,
+                    contents=contents,
+                    config=gen_config,
+                ),
+                timeout=GEMINI_TIMEOUT_SECONDS,
             )
 
             function_calls = response.function_calls or []
@@ -472,7 +503,7 @@ async def run_genie_turn_stream(
                 yield {"type": "tool_call", "tool": name, "args": args}
 
                 if name in GENIE_TOOL_NAMES:
-                    result = execute_mcp_tool_for_user(name, args, user.id)
+                    result = execute_mcp_tool_for_user(name, args, user_id)
                 else:
                     result = {"ok": False, "error_code": "TOOL_NOT_ALLOWED", "error": f"Genie cannot call {name}."}
                 summary = _summarize(result)
@@ -488,13 +519,18 @@ async def run_genie_turn_stream(
         else:
             final_text = "I hit the tool-call step limit for this turn. Please rephrase or check your live cart."
     except Exception as exc:
-        # Graceful fallback if API key is invalid or rate-limited during demo
-        fallback_reply, fb_trace = _run_deterministic_fallback(db, user, user_message)
-        tool_trace.extend(fb_trace)
-        final_text = (
-            f"*(Gemini API unavailable: {type(exc).__name__} — switched to local safe fallback.)*\n\n"
-            + fallback_reply
-        )
+        # The evals detect a failed Gemini turn by the "Gemini API unavailable:" text.
+        notice = f"Gemini API unavailable: {type(exc).__name__}"
+        if any(t["ok"] and t["tool"] in STATE_CHANGING_TOOLS for t in tool_trace):
+            final_text = f"*({notice}.)*\n\n" + _reply_after_partial_turn(
+                commerce.serialize_cart(db, user), tool_trace
+            )
+        else:
+            fallback_reply, fb_trace = _run_deterministic_fallback(db, user, user_message)
+            tool_trace.extend(fb_trace)
+            final_text = f"*({notice} — switched to local safe fallback.)*\n\n" + fallback_reply
+    finally:
+        await client.aio.aclose()
 
     db.add(
         ChatMessage(
