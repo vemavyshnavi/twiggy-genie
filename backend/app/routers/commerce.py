@@ -43,6 +43,12 @@ class PrepareOrderRequest(BaseModel):
 
 class ConfirmOrderRequest(BaseModel):
     confirmation_token: str
+    approval_token: Optional[str] = None
+    high_value_confirmed: bool = False
+
+
+class ApproveOrderRequest(BaseModel):
+    confirmation_token: str
     high_value_confirmed: bool = False
 
 
@@ -170,7 +176,7 @@ def clear_user_cart(user: User = Depends(get_current_user), db: Session = Depend
     return commerce.clear_cart(db=db, user=user)
 
 
-# --- Two-step order checkout & lifecycle ---
+# --- Explicit-approval order checkout & lifecycle ---
 
 @router.post("/orders/prepare")
 def prepare_order(payload: PrepareOrderRequest, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
@@ -189,6 +195,20 @@ def prepare_order(payload: PrepareOrderRequest, user: User = Depends(get_current
 def confirm_order(payload: ConfirmOrderRequest, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     return _handle(
         lambda: commerce.confirm_order(
+            db=db,
+            user=user,
+            confirmation_token=payload.confirmation_token,
+            approval_token=payload.approval_token,
+            high_value_confirmed=payload.high_value_confirmed,
+            source="rest_api",
+        )
+    )
+
+
+@router.post("/orders/approve")
+def approve_order(payload: ApproveOrderRequest, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    return _handle(
+        lambda: commerce.approve_order(
             db=db,
             user=user,
             confirmation_token=payload.confirmation_token,

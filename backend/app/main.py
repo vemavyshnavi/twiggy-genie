@@ -48,6 +48,7 @@ app.include_router(auth.router)
 app.include_router(commerce.router)
 app.include_router(chat.router)
 app.include_router(evals.router)
+app.include_router(evals.eval_router)
 
 # Mount authenticated remote MCP server (Streamable HTTP) at /mcp
 mcp_app = create_mcp_asgi_app()

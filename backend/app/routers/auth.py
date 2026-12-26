@@ -18,7 +18,7 @@ from app.auth.security import (
 from app.db.models import ApiToken, Cart, User
 from app.db.session import get_db
 from app.guardrails.safety import looks_like_injected_address, normalize_allergens
-from app.services.commerce import serialize_user
+from app.services.commerce import invalidate_pending_order_approvals, serialize_user
 from app.services.geo import CITY_CENTERS, get_city_defaults
 
 router = APIRouter(prefix="/api/v1/auth", tags=["auth"])
@@ -154,6 +154,20 @@ def update_me(payload: UpdateProfileRequest, user: User = Depends(get_current_us
         user.lng = float(payload.lng)
     if payload.max_budget is not None:
         user.max_budget = None if payload.max_budget == 0 else float(payload.max_budget)
+
+    if any(
+        value is not None
+        for value in (
+            payload.diet,
+            payload.allergens,
+            payload.city,
+            payload.address_label,
+            payload.lat,
+            payload.lng,
+            payload.max_budget,
+        )
+    ):
+        invalidate_pending_order_approvals(db, user.id)
 
     db.commit()
     db.refresh(user)

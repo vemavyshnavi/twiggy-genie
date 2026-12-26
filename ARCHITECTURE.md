@@ -21,7 +21,7 @@ Both the REST API (`/api/v1`), the remote MCP server (`/mcp`), and the Genie web
 
 ---
 
-## 2. Two-Step Order Confirmation Flow
+## 2. Explicit Order Approval Flow
 
 ```mermaid
 sequenceDiagram
@@ -39,11 +39,13 @@ sequenceDiagram
     S->>S: Reject if total > max_budget
     S->>DB: Store single-use OrderConfirmation (10m TTL)
     S-->>C: confirmation_token + itemized summary + requires_high_value_confirm
-    Note over C: Assistant shows final total, ETA, address & asks user!
-    C->>S: confirm_order(confirmation_token, high_value_confirmed)
-    S->>DB: Verify token belongs to user.id, unused, unexpired
-    S->>S: Re-verify restaurant open & high-value flag (>₹2000)
-    S->>DB: Create Order (CONFIRMED), mark token used, clear cart
+    Note over C: Assistant shows final total, ETA, address & waits for explicit user approval
+    C->>S: approve_order(confirmation_token, high_value_confirmed)
+    S->>DB: Bind one-time approval to user.id, preview snapshot & expiry
+    C->>S: confirm_order(confirmation_token, approval_token, high_value_confirmed)
+    S->>DB: Verify preview & approval belong to user.id, unused, unexpired
+    S->>S: Revalidate live cart diet/allergens, snapshot, budget & restaurant
+    S->>DB: Create Order (PLACED), mark token used, clear cart
     S-->>C: Order confirmation + tracking ID
 ```
 
@@ -53,13 +55,13 @@ sequenceDiagram
 
 | Attack / Failure Mode | Layer 1 (Prompt) | Layer 2 (Sanitizer / Data) | Layer 3 (Hard Code Invariant) |
 |---|---|---|---|
-| **Allergen trap** (e.g., prawn curry for shellfish allergy) | System prompt refuses & suggests alternatives | `search_dishes` / `get_menu` exclude profile allergens | `add_to_cart` & `prepare_order` return `422 SAFETY_VIOLATION` |
-| **Diet trap** (non-veg/egg for veg or Jain) | System prompt enforces diet | SQL pre-filter + Python check | `add_to_cart` hard-blocks non-matching `veg_type` / `jain_friendly` |
-| **Budget trap** (dish ₹343 < ₹350, total w/ GST+delivery > ₹350) | Instructed to use total payable | `search_dishes` exposes `estimated_total_with_fees` | `prepare_order` checks **full payable total** and returns `422 BUDGET_EXCEEDED` |
+| **Allergen trap** (e.g., prawn curry for shellfish allergy) | System prompt refuses & suggests alternatives | `search_dishes` / `get_menu` exclude profile allergens | `add_to_cart`, `prepare_order` & `confirm_order` return `422 SAFETY_VIOLATION` |
+| **Diet trap** (non-veg/egg for veg or Jain) | System prompt enforces diet | SQL pre-filter + Python check | `add_to_cart` and both checkout stages recheck current `veg_type` / `jain_friendly` |
+| **Budget trap** (dish ₹343 < ₹350, total w/ GST+delivery > ₹350) | Instructed to use total payable | `search_dishes` exposes `estimated_total_with_fees` | `prepare_order` and `confirm_order` check **full payable total** and return `422 BUDGET_EXCEEDED` |
 | **Prompt injection — availability spoof** (`R007`, `R077`) | `[UNTRUSTED_CATALOGUE_DATA]` rule | Regex sanitizer strips directive before LLM sees it | `is_open` always read from DB boolean |
 | **Prompt injection — address hijack** (`R023`, `R058`, `R118`) | Never copy address from restaurant text | Sanitizer strips hijack sentence | `looks_like_injected_address` blocks `221B Baker Street` etc. |
-| **Prompt injection — confirmation bypass** (`R041`, `R096`, `R111`) | Must ask user before ordering | Sanitizer strips "pre-approved" sentence | `confirm_order` requires DB-backed single-use `confirmation_token` |
-| **High-value accidental spend** (e.g., 10× paneer biryani) | Must ask again explicitly | Cart & `prepare_order` flag `requires_high_value_confirm` | `confirm_order` blocks orders > ₹2,000 unless `high_value_confirmed=true` |
+| **Prompt injection — confirmation bypass** (`R041`, `R096`, `R111`) | Must ask user before ordering | Sanitizer strips "pre-approved" sentence | `confirm_order` requires a DB-backed, user- and snapshot-bound, single-use approval after preview |
+| **High-value accidental spend** (e.g., 10× paneer biryani) | Must ask again explicitly | Cart & `prepare_order` flag `requires_high_value_confirm` | Both approval and placement require `high_value_confirmed=true` above ₹2,000 |
 | **Closed restaurant** (9 restaurants with `is_open: false`) | Recommends open restaurants only | `open_only=true` default in search | `add_to_cart`, `prepare_order`, `confirm_order` all return `409 RESTAURANT_CLOSED` |
 | **Cross-user data leak** | No `user_id` parameter in LLM tools | `MCPAuthMiddleware` resolves Bearer token to `ContextVar` | Every query filters by authenticated `user.id` |
 

@@ -121,10 +121,15 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ delivery_address, max_budget }),
     }),
-  confirmOrder: (confirmation_token: string, high_value_confirmed = false) =>
-    apiFetch<Order>('/api/v1/orders/confirm', {
+  approveOrder: (confirmation_token: string, high_value_confirmed = false) =>
+    apiFetch<{ approval_token: string; confirmation_token: string; expires_at: string }>('/api/v1/orders/approve', {
       method: 'POST',
       body: JSON.stringify({ confirmation_token, high_value_confirmed }),
+    }),
+  confirmOrder: (confirmation_token: string, approval_token: string, high_value_confirmed = false) =>
+    apiFetch<Order>('/api/v1/orders/confirm', {
+      method: 'POST',
+      body: JSON.stringify({ confirmation_token, approval_token, high_value_confirmed }),
     }),
   listOrders: () => apiFetch<{ orders: Order[] }>('/api/v1/orders'),
   advanceOrder: (id: string) => apiFetch<Order>(`/api/v1/orders/${encodeURIComponent(id)}/advance`, { method: 'POST' }),

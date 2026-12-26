@@ -1,4 +1,10 @@
+import math
+import re
+from collections import Counter
 from pathlib import Path
+from typing import Literal
+
+from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -8,6 +14,56 @@ APP_DIR = Path(__file__).resolve().parent
 BACKEND_DIR = APP_DIR.parent
 DATA_DIR = BACKEND_DIR / "data" / "twiggy_genie_v1"
 DEFAULT_DB_PATH = BACKEND_DIR / "twiggy.db"
+DEVELOPMENT_JWT_SECRET = "twiggy-genie-local-dev-secret-change-in-production"
+MIN_PRODUCTION_JWT_SECRET_LENGTH = 43
+MIN_PRODUCTION_JWT_SECRET_UNIQUE_CHARACTERS = 16
+MIN_PRODUCTION_JWT_SECRET_ENTROPY_PER_CHARACTER = 4.0
+KNOWN_INSECURE_JWT_SECRETS = frozenset(
+    {
+        DEVELOPMENT_JWT_SECRET,
+        "change-me-to-a-long-random-string-in-production",
+        "change-me",
+        "changeme",
+        "secret",
+        "password",
+        "your-secret-key",
+    }
+)
+PREDICTABLE_SECRET_SEQUENCES = (
+    "abcdefghijklmnopqrstuvwxyz",
+    "zyxwvutsrqponmlkjihgfedcba",
+    "0123456789",
+    "9876543210",
+    "qwertyuiop",
+    "poiuytrewq",
+    "asdfghjkl",
+    "lkjhgfdsa",
+    "zxcvbnm",
+    "mnbvcxz",
+)
+
+
+def _is_weak_production_jwt_secret(secret: str) -> bool:
+    if (
+        len(secret) < MIN_PRODUCTION_JWT_SECRET_LENGTH
+        or secret.casefold() in KNOWN_INSECURE_JWT_SECRETS
+        or re.fullmatch(r"[A-Za-z0-9_-]+", secret) is None
+        or re.search(r"(.)\1{3,}", secret) is not None
+        or len(set(secret)) < MIN_PRODUCTION_JWT_SECRET_UNIQUE_CHARACTERS
+    ):
+        return True
+
+    frequencies = [count / len(secret) for count in Counter(secret).values()]
+    shannon_entropy = -sum(frequency * math.log2(frequency) for frequency in frequencies)
+    if shannon_entropy < MIN_PRODUCTION_JWT_SECRET_ENTROPY_PER_CHARACTER:
+        return True
+
+    normalized = secret.casefold()
+    for sequence in PREDICTABLE_SECRET_SEQUENCES:
+        if any(sequence[index:index + 8] in normalized for index in range(len(sequence) - 7)):
+            return True
+
+    return False
 
 
 class Settings(BaseSettings):
@@ -18,9 +74,10 @@ class Settings(BaseSettings):
     )
 
     app_name: str = "Twiggy Genie"
+    app_env: Literal["development", "production"] = "development"
     database_url: str = f"sqlite:///{DEFAULT_DB_PATH.as_posix()}"
 
-    jwt_secret: str = "twiggy-genie-local-dev-secret-change-in-production"
+    jwt_secret: str = DEVELOPMENT_JWT_SECRET
     jwt_algorithm: str = "HS256"
     jwt_expires_minutes: int = 1440
 
@@ -44,18 +101,37 @@ class Settings(BaseSettings):
     demo_mcp_token: str = "twg_demo_local_mcp_token_2026"
 
     @property
+    def is_production(self) -> bool:
+        return self.app_env == "production"
+
+    @model_validator(mode="after")
+    def validate_production_jwt_secret(self) -> "Settings":
+        secret = self.jwt_secret.strip()
+        if self.is_production and _is_weak_production_jwt_secret(secret):
+            raise ValueError(
+                "APP_ENV=production requires a securely generated URL-safe JWT_SECRET "
+                f"with at least {MIN_PRODUCTION_JWT_SECRET_LENGTH} characters and no known, "
+                "repeated, predictable, or low-diversity pattern. Length alone does not "
+                "prove cryptographic strength. Generate one with "
+                '`python -c "import secrets; print(secrets.token_urlsafe(32))"`.'
+            )
+        return self
+
+    @property
     def cors_origin_list(self) -> list[str]:
         return [o.strip() for o in self.cors_origins.split(",") if o.strip()]
 
     @property
     def resolved_database_url(self) -> str:
-        """Resolve relative sqlite:///./foo.db paths against BACKEND_DIR for portability."""
+        """Resolve local SQLite paths and normalize PostgreSQL URLs for psycopg 3."""
         url = self.database_url.strip()
         if url.startswith("sqlite:///./"):
             rel = url[len("sqlite:///./"):]
             return f"sqlite:///{(BACKEND_DIR / rel).as_posix()}"
         if url.startswith("postgres://"):
-            return "postgresql://" + url[len("postgres://"):]
+            return "postgresql+psycopg://" + url[len("postgres://"):]
+        if url.startswith("postgresql://"):
+            return "postgresql+psycopg://" + url[len("postgresql://"):]
         return url
 
 

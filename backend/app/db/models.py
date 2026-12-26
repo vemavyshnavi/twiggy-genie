@@ -155,6 +155,24 @@ class OrderConfirmation(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
 
 
+class OrderApproval(Base):
+    """One-time user approval bound to a specific order preview and checkout snapshot."""
+
+    __tablename__ = "order_approvals"
+
+    token_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    confirmation_token: Mapped[str] = mapped_column(
+        ForeignKey("order_confirmations.token", ondelete="CASCADE"), index=True, nullable=False
+    )
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False)
+    checkout_snapshot_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    high_value_confirmed: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    used: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    invalidated: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
 class Order(Base):
     __tablename__ = "orders"
 
@@ -162,8 +180,8 @@ class Order(Base):
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False)
     restaurant_id: Mapped[str] = mapped_column(ForeignKey("restaurants.id"), nullable=False)
     restaurant_name: Mapped[str] = mapped_column(String(160), nullable=False)
-    status: Mapped[str] = mapped_column(String(32), default="CONFIRMED", nullable=False, index=True)
-    # Lifecycle: CONFIRMED -> PREPARING -> OUT_FOR_DELIVERY -> DELIVERED | CANCELLED
+    status: Mapped[str] = mapped_column(String(32), default="PLACED", nullable=False, index=True)
+    # Lifecycle: PLACED -> ACCEPTED -> PREPARING -> OUT_FOR_DELIVERY -> DELIVERED | CANCELLED from PLACED
     delivery_address: Mapped[str] = mapped_column(String(255), nullable=False)
     delivery_lat: Mapped[float] = mapped_column(Float, nullable=False)
     delivery_lng: Mapped[float] = mapped_column(Float, nullable=False)

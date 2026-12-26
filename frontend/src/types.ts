@@ -97,7 +97,7 @@ export interface Order {
   id: string
   restaurant_id: string
   restaurant_name: string
-  status: 'CONFIRMED' | 'PREPARING' | 'OUT_FOR_DELIVERY' | 'DELIVERED' | 'CANCELLED'
+  status: 'PLACED' | 'ACCEPTED' | 'PREPARING' | 'OUT_FOR_DELIVERY' | 'DELIVERED' | 'CANCELLED'
   delivery_address: string
   subtotal: number
   gst: number

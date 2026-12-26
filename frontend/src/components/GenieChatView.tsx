@@ -196,8 +196,13 @@ export function GenieChatView({
     if (!confirmation) return
     setConfirmingOrder(true)
     try {
+      const approval = await api.approveOrder(
+        confirmation.confirmation_token,
+        confirmation.requires_high_value_confirm ? highValueChecked : false
+      )
       const order = await api.confirmOrder(
         confirmation.confirmation_token,
+        approval.approval_token,
         confirmation.requires_high_value_confirm ? highValueChecked : false
       )
       setConfirmation(null)
@@ -479,7 +484,7 @@ export function GenieChatView({
         )}
       </div>
 
-      {/* Two-step Confirmation Modal */}
+      {/* Preview and explicit approval modal */}
       {confirmation && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-sm">
           <div className="w-full max-w-md rounded-2xl bg-white p-6 shadow-2xl">
@@ -553,7 +558,7 @@ export function GenieChatView({
                 onClick={handleConfirmOrder}
                 className="flex-1 rounded-xl bg-emerald-600 py-2.5 text-sm font-semibold text-white hover:bg-emerald-700 disabled:opacity-40"
               >
-                {confirmingOrder ? 'Placing...' : 'Place Order'}
+                {confirmingOrder ? 'Placing...' : 'Approve & Place Order'}
               </button>
             </div>
           </div>

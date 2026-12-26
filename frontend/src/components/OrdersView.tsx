@@ -3,7 +3,7 @@ import { CheckCircle2, Clock, FastForward, Package, RefreshCw, XCircle } from 'l
 import { api } from '../api'
 import type { Order } from '../types'
 
-const STEPS = ['CONFIRMED', 'PREPARING', 'OUT_FOR_DELIVERY', 'DELIVERED']
+const STEPS = ['PLACED', 'ACCEPTED', 'PREPARING', 'OUT_FOR_DELIVERY', 'DELIVERED']
 
 export function OrdersView() {
   const [orders, setOrders] = useState<Order[]>([])
@@ -47,7 +47,7 @@ export function OrdersView() {
       <div className="flex items-center justify-between">
         <div>
           <h2 className="text-lg font-bold text-slate-900">Your Orders</h2>
-          <p className="text-xs text-slate-500">Auto-simulates every 15s (CONFIRMED → PREPARING → OUT_FOR_DELIVERY → DELIVERED)</p>
+          <p className="text-xs text-slate-500">Auto-simulates every 15s (PLACED → ACCEPTED → PREPARING → OUT_FOR_DELIVERY → DELIVERED)</p>
         </div>
         <button
           type="button"
@@ -103,7 +103,7 @@ export function OrdersView() {
 
                 {/* Progress timeline */}
                 {o.status !== 'CANCELLED' && (
-                  <div className="mt-4 grid grid-cols-4 gap-2">
+                  <div className="mt-4 grid grid-cols-5 gap-2">
                     {STEPS.map((st, idx) => (
                       <div key={st} className="space-y-1">
                         <div
@@ -129,7 +129,7 @@ export function OrdersView() {
                     {o.items.map((it) => `${it.quantity}× ${it.name}`).join(', ')}
                   </p>
                   <div className="flex gap-2">
-                    {o.status === 'CONFIRMED' && (
+                    {o.status === 'PLACED' && (
                       <button
                         type="button"
                         onClick={() => handleCancel(o.id)}

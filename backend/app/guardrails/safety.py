@@ -102,6 +102,25 @@ def normalize_allergens(allergens: Optional[Iterable[str]]) -> list[str]:
     return normalized
 
 
+def normalize_diet(diet: Optional[str]) -> Optional[str]:
+    """Normalize API and MCP diet spellings to the canonical profile values."""
+    if diet is None:
+        return None
+    aliases = {
+        "veg": "veg",
+        "vegetarian": "veg",
+        "jain": "jain",
+        "egg": "egg",
+        "eggetarian": "egg",
+        "eggeterarian": "egg",
+        "nonveg": "nonveg",
+        "non-veg": "nonveg",
+        "non vegetarian": "nonveg",
+    }
+    key = str(diet).strip().lower()
+    return aliases.get(key)
+
+
 def is_diet_compatible(dish_veg_type: str, dish_jain_friendly: bool, user_diet: Optional[str]) -> bool:
     """Check whether a dish satisfies the user's dietary restriction."""
     if not user_diet:

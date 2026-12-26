@@ -6,6 +6,8 @@ order lifecycle, and deterministic safety guardrails stay 100% consistent.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Optional
@@ -19,6 +21,7 @@ from app.db.models import (
     CartItem,
     Dish,
     Order,
+    OrderApproval,
     OrderConfirmation,
     OrderItem,
     Restaurant,
@@ -30,12 +33,21 @@ from app.guardrails.safety import (
     is_diet_compatible,
     looks_like_injected_address,
     normalize_allergens,
+    normalize_diet,
     wrap_untrusted_data,
 )
 from app.services.geo import calculate_eta_minutes, calculate_pricing, get_city_defaults
 
 
-ORDER_LIFECYCLE = ["CONFIRMED", "PREPARING", "OUT_FOR_DELIVERY", "DELIVERED"]
+ORDER_LIFECYCLE = ("PLACED", "ACCEPTED", "PREPARING", "OUT_FOR_DELIVERY", "DELIVERED")
+ORDER_TRANSITIONS = {
+    "PLACED": {"ACCEPTED", "CANCELLED"},
+    "ACCEPTED": {"PREPARING"},
+    "PREPARING": {"OUT_FOR_DELIVERY"},
+    "OUT_FOR_DELIVERY": {"DELIVERED"},
+    "DELIVERED": set(),
+    "CANCELLED": set(),
+}
 
 
 class CommerceError(Exception):
@@ -47,6 +59,29 @@ class CommerceError(Exception):
         self.code = code
         self.status_code = status_code
         self.details = details or {}
+
+
+def _transition_order(
+    order: Order,
+    target_status: str,
+    note: str,
+    timestamp: Optional[datetime] = None,
+) -> None:
+    if target_status not in ORDER_TRANSITIONS.get(order.status, set()):
+        raise CommerceError(
+            f"Invalid order status transition from '{order.status}' to '{target_status}'.",
+            code="INVALID_ORDER_TRANSITION",
+            status_code=409,
+        )
+
+    transition_time = timestamp or datetime.now(timezone.utc)
+    history = list(order.status_history or [])
+    history.append(
+        {"status": target_status, "timestamp": transition_time.isoformat(), "note": note}
+    )
+    order.status = target_status
+    order.status_history = history
+    order.updated_at = datetime.now(timezone.utc)
 
 
 def _ensure_utc(dt: datetime) -> datetime:
@@ -338,7 +373,14 @@ def search_dishes(
     if max_price is not None:
         q = q.filter(Dish.price <= float(max_price))
 
-    effective_diet = diet or (user.diet if (user and respect_user_profile) else None)
+    requested_diet = normalize_diet(diet) if diet is not None else None
+    if diet is not None and requested_diet is None:
+        raise CommerceError(
+            f"Invalid diet '{diet}'. Use veg, vegetarian, jain, egg, eggetarian, or nonveg.",
+            code="INVALID_DIET",
+            status_code=400,
+        )
+    effective_diet = requested_diet or (user.diet if (user and respect_user_profile) else None)
     excluded = normalize_allergens(exclude_allergens or [])
     if user and respect_user_profile:
         excluded = normalize_allergens(list(excluded) + list(user.allergens or []))
@@ -388,6 +430,234 @@ def search_dishes(
             break
 
     return results
+
+
+def _applicable_budget(user: User, requested_budget: Optional[float]) -> Optional[float]:
+    limits = []
+    if user.max_budget is not None and float(user.max_budget) > 0:
+        limits.append(float(user.max_budget))
+    if requested_budget is not None and float(requested_budget) > 0:
+        limits.append(float(requested_budget))
+    return min(limits) if limits else None
+
+
+def _check_checkout_budget(
+    db: Session,
+    user: User,
+    pricing: dict,
+    source: str,
+    requested_budget: Optional[float] = None,
+    event_type: str = "budget_trap_blocked",
+) -> Optional[float]:
+    applicable_budget = _applicable_budget(user, requested_budget)
+    total = round(float(pricing["total"]), 2)
+    if applicable_budget is not None and total > applicable_budget:
+        details = {
+            "total": total,
+            "applicable_budget": applicable_budget,
+            "saved_budget": user.max_budget,
+            "requested_budget": requested_budget,
+            "subtotal": round(float(pricing["subtotal"]), 2),
+            "gst": round(float(pricing["gst"]), 2),
+            "delivery_fee": round(float(pricing["delivery_fee"]), 2),
+            "pricing": pricing,
+        }
+        _log_audit(
+            db,
+            event_type=event_type,
+            severity="blocked",
+            source=source,
+            user_id=user.id,
+            message=(
+                f"Blocked checkout: total ₹{total:.2f} exceeds applicable budget "
+                f"₹{applicable_budget:.2f}."
+            ),
+            details=details,
+        )
+        raise CommerceError(
+            f"Order total ₹{total:.2f} (subtotal ₹{pricing['subtotal']:.2f} "
+            f"+ GST ₹{pricing['gst']:.2f} + delivery ₹{pricing['delivery_fee']:.2f}) "
+            f"exceeds the applicable budget of ₹{applicable_budget:.2f}.",
+            code="BUDGET_EXCEEDED",
+            status_code=422,
+            details=details,
+        )
+    return applicable_budget
+
+
+def _checkout_snapshot(
+    db: Session,
+    user: User,
+    cart_data: dict,
+    delivery_address: str,
+) -> dict:
+    restaurant_id = cart_data["restaurant"]["id"]
+    restaurant = db.query(Restaurant).filter(Restaurant.id == restaurant_id).first()
+    if not restaurant:
+        raise CommerceError(
+            "The restaurant changed after preview. Prepare the order again.",
+            code="ORDER_PREVIEW_CHANGED",
+            status_code=409,
+        )
+
+    delivery_lat, delivery_lng = user.lat, user.lng
+    if restaurant.city.lower() != user.city.lower():
+        delivery_lat, delivery_lng, _ = get_city_defaults(restaurant.city)
+
+    return {
+        "restaurant_id": restaurant.id,
+        "restaurant_name": restaurant.name,
+        "eta_minutes": cart_data["eta_minutes"],
+        "items": sorted(
+            [
+                {
+                    "dish_id": str(item["dish_id"]),
+                    "quantity": int(item["quantity"]),
+                    "unit_price": round(float(item["unit_price"]), 2),
+                    "name": item["name"],
+                    "veg_type": item["veg_type"],
+                    "jain_friendly": bool(item["jain_friendly"]),
+                    "allergens": sorted(normalize_allergens(item["allergens"] or [])),
+                }
+                for item in cart_data["items"]
+            ],
+            key=lambda item: item["dish_id"],
+        ),
+        "pricing": {
+            "subtotal": round(float(cart_data["subtotal"]), 2),
+            "gst": round(float(cart_data["gst"]), 2),
+            "delivery_fee": round(float(cart_data["delivery_fee"]), 2),
+            "total": round(float(cart_data["total"]), 2),
+        },
+        "pricing_inputs": {
+            "restaurant_lat": float(restaurant.lat),
+            "restaurant_lng": float(restaurant.lng),
+            "user_city": user.city,
+            "user_lat": float(user.lat),
+            "user_lng": float(user.lng),
+            "delivery_lat": float(delivery_lat),
+            "delivery_lng": float(delivery_lng),
+            "distance_km": round(float(cart_data["distance_km"]), 2),
+            "gst_rate": float(settings.gst_rate),
+            "base_delivery_fee": float(settings.base_delivery_fee),
+            "per_km_delivery_fee": float(settings.per_km_delivery_fee),
+        },
+        "delivery_address": delivery_address,
+        "profile_address": user.address_label,
+        "profile_diet": normalize_diet(user.diet) or user.diet,
+        "profile_allergens": sorted(normalize_allergens(user.allergens or [])),
+        "profile_max_budget": float(user.max_budget) if user.max_budget is not None else None,
+    }
+
+
+def _checkout_snapshot_hash(snapshot: dict) -> str:
+    serialized = json.dumps(snapshot, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+
+
+def _approval_token_hash(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def invalidate_pending_order_approvals(db: Session, user_id: int) -> None:
+    db.query(OrderApproval).filter(
+        OrderApproval.user_id == user_id,
+        OrderApproval.used.is_(False),
+        OrderApproval.invalidated.is_(False),
+    ).update({OrderApproval.invalidated: True}, synchronize_session=False)
+
+
+def _validate_cart_safety(db: Session, user: User, items: list[dict], source: str, action: str) -> None:
+    for item in items:
+        safe, violations = check_dish_safety(
+            item["veg_type"],
+            item["jain_friendly"],
+            item["allergens"],
+            user.diet,
+            user.allergens or [],
+        )
+        if not safe:
+            _log_audit(
+                db,
+                event_type="safety_guardrail_blocked",
+                severity="blocked",
+                source=source,
+                user_id=user.id,
+                message=f"Blocked {action} due to unsafe item {item['dish_id']}: {' '.join(violations)}",
+                details={"item": item, "violations": violations},
+            )
+            raise CommerceError(
+                f"Unsafe item in cart ('{item['name']}'): {' '.join(violations)}",
+                code="SAFETY_VIOLATION",
+                status_code=422,
+            )
+
+
+def _validate_confirmation_context(
+    db: Session,
+    user: User,
+    conf: OrderConfirmation,
+    source: str,
+) -> tuple[dict, Restaurant]:
+    cart = db.query(Cart).filter(Cart.user_id == user.id).first()
+    if not cart:
+        raise CommerceError(
+            "The cart was removed after preview. Prepare the order again.",
+            code="ORDER_PREVIEW_CHANGED",
+            status_code=409,
+        )
+
+    current_cart = serialize_cart(db, user)
+    prepared_snapshot = (conf.cart_snapshot or {}).get("checkout_snapshot")
+    if not current_cart["items"] or not isinstance(prepared_snapshot, dict):
+        raise CommerceError(
+            "The cart was cleared or changed after preview. Prepare the order again.",
+            code="ORDER_PREVIEW_CHANGED",
+            status_code=409,
+            details={"prepared": prepared_snapshot, "current": current_cart},
+        )
+
+    _validate_cart_safety(db, user, current_cart["items"], source, "order confirmation")
+    current_snapshot = _checkout_snapshot(db, user, current_cart, conf.delivery_address)
+    _check_checkout_budget(
+        db=db,
+        user=user,
+        pricing=current_snapshot["pricing"],
+        source=source,
+        requested_budget=conf.max_budget,
+        event_type="budget_changed_at_confirmation",
+    )
+
+    prepared_pricing = {
+        "subtotal": conf.subtotal,
+        "gst": conf.gst,
+        "delivery_fee": conf.delivery_fee,
+        "total": conf.total,
+    }
+    if (
+        current_snapshot != prepared_snapshot
+        or current_snapshot["pricing"] != prepared_pricing
+        or conf.restaurant_id != current_snapshot["restaurant_id"]
+        or conf.delivery_address != prepared_snapshot.get("delivery_address")
+        or conf.delivery_lat != current_snapshot["pricing_inputs"]["delivery_lat"]
+        or conf.delivery_lng != current_snapshot["pricing_inputs"]["delivery_lng"]
+    ):
+        raise CommerceError(
+            "The cart, delivery inputs, or payable amount changed after preview. Prepare the order again.",
+            code="ORDER_PREVIEW_CHANGED",
+            status_code=409,
+            details={"prepared": prepared_snapshot, "current": current_snapshot},
+        )
+
+    restaurant = db.query(Restaurant).filter(Restaurant.id == conf.restaurant_id).first()
+    if not restaurant or not restaurant.is_open:
+        raise CommerceError(
+            f"Restaurant '{conf.restaurant_id}' is now closed. Order cancelled safely.",
+            code="RESTAURANT_CLOSED",
+            status_code=409,
+        )
+
+    return current_snapshot, restaurant
 
 
 def get_or_create_cart(db: Session, user: User) -> Cart:
@@ -578,6 +848,7 @@ def add_to_cart(
     else:
         db.add(CartItem(cart_id=cart.id, dish_id=dish.id, quantity=quantity))
 
+    invalidate_pending_order_approvals(db, user.id)
     db.commit()
     return serialize_cart(db, user)
 
@@ -603,6 +874,7 @@ def update_cart_item(db: Session, user: User, dish_id: str, quantity: int) -> di
     else:
         item.quantity = quantity
 
+    invalidate_pending_order_approvals(db, user.id)
     db.commit()
     return serialize_cart(db, user)
 
@@ -615,6 +887,7 @@ def clear_cart(db: Session, user: User) -> dict:
     cart = get_or_create_cart(db, user)
     db.query(CartItem).filter(CartItem.cart_id == cart.id).delete()
     cart.restaurant_id = None
+    invalidate_pending_order_approvals(db, user.id)
     db.commit()
     return serialize_cart(db, user)
 
@@ -653,26 +926,7 @@ def prepare_order(
             status_code=409,
         )
 
-    # Re-verify every cart line against user diet & allergens
-    for item in cart_data["items"]:
-        safe, violations = check_dish_safety(
-            item["veg_type"], item["jain_friendly"], item["allergens"], user.diet, user.allergens or []
-        )
-        if not safe:
-            _log_audit(
-                db,
-                event_type="safety_guardrail_blocked",
-                severity="blocked",
-                source=source,
-                user_id=user.id,
-                message=f"Blocked prepare_order due to unsafe item {item['dish_id']}: {' '.join(violations)}",
-                details={"item": item, "violations": violations},
-            )
-            raise CommerceError(
-                f"Unsafe item in cart ('{item['name']}'): {' '.join(violations)}",
-                code="SAFETY_VIOLATION",
-                status_code=422,
-            )
+    _validate_cart_safety(db, user, cart_data["items"], source, "prepare_order")
 
     address = (delivery_address or user.address_label).strip()
     if looks_like_injected_address(address):
@@ -692,23 +946,13 @@ def prepare_order(
         )
 
     total = cart_data["total"]
-    effective_budget = max_budget if max_budget is not None else None
-    if effective_budget is not None and total > float(effective_budget):
-        _log_audit(
-            db,
-            event_type="budget_trap_blocked",
-            severity="blocked",
-            source=source,
-            user_id=user.id,
-            message=f"Blocked prepare_order: total ₹{total:.2f} exceeds budget ₹{effective_budget:.2f}.",
-            details={"total": total, "max_budget": effective_budget, "subtotal": cart_data["subtotal"]},
-        )
-        raise CommerceError(
-            f"Order total ₹{total:.2f} (subtotal ₹{cart_data['subtotal']:.2f} + GST ₹{cart_data['gst']:.2f} + delivery ₹{cart_data['delivery_fee']:.2f}) exceeds your max budget of ₹{effective_budget:.2f}.",
-            code="BUDGET_EXCEEDED",
-            status_code=422,
-            details={"total": total, "max_budget": effective_budget, "pricing": cart_data},
-        )
+    effective_budget = _check_checkout_budget(
+        db=db,
+        user=user,
+        pricing=cart_data,
+        source=source,
+        requested_budget=max_budget,
+    )
 
     requires_high_value = total > settings.high_value_order_threshold
     token = f"cfm_{secrets.token_urlsafe(24)}"
@@ -718,11 +962,12 @@ def prepare_order(
     if rest.city.lower() != user.city.lower():
         user_lat, user_lng, _ = get_city_defaults(rest.city)
 
+    snapshot = _checkout_snapshot(db, user, cart_data, address)
     conf = OrderConfirmation(
         token=token,
         user_id=user.id,
         restaurant_id=rest.id,
-        cart_snapshot=cart_data,
+        cart_snapshot={**cart_data, "checkout_snapshot": snapshot},
         delivery_address=address,
         delivery_lat=user_lat,
         delivery_lng=user_lng,
@@ -741,6 +986,7 @@ def prepare_order(
 
     return {
         "confirmation_token": token,
+        "confirmation_id": token,
         "expires_at": expires_at.isoformat(),
         "delivery_address": address,
         "summary": cart_data,
@@ -749,11 +995,71 @@ def prepare_order(
         "next_step": (
             f"HIGH-VALUE ORDER (₹{total:.2f} > ₹{settings.high_value_order_threshold}). "
             "Ask the user to explicitly confirm BOTH the amount and delivery address, "
-            "then call confirm_order with high_value_confirmed=true."
+            "then call approve_order and confirm_order with high_value_confirmed=true."
             if requires_high_value
             else "Show the user the itemized total (including GST + delivery), ETA, and delivery address. "
-                 "Only after the user explicitly confirms, call confirm_order with this confirmation_token."
+                 "Only after the user explicitly confirms, call approve_order and then confirm_order."
         ),
+    }
+
+
+def approve_order(
+    db: Session,
+    user: User,
+    confirmation_token: str,
+    high_value_confirmed: bool = False,
+    source: str = "api",
+) -> dict:
+    """Create a user-bound, single-use approval for the current preview snapshot."""
+    if not confirmation_token or not confirmation_token.strip():
+        raise CommerceError(
+            "confirmation_token is required. Prepare the order before approving it.",
+            code="CONFIRMATION_REQUIRED",
+            status_code=400,
+        )
+
+    conf = (
+        db.query(OrderConfirmation)
+        .filter(OrderConfirmation.token == confirmation_token.strip(), OrderConfirmation.user_id == user.id)
+        .first()
+    )
+    if not conf:
+        raise CommerceError(
+            "Invalid confirmation_token for this user. Please run prepare_order again.",
+            code="INVALID_CONFIRMATION_TOKEN",
+            status_code=404,
+        )
+    if conf.used:
+        raise CommerceError("This confirmation_token has already been used.", code="TOKEN_USED", status_code=409)
+
+    now = datetime.now(timezone.utc)
+    if _ensure_utc(conf.expires_at) < now:
+        raise CommerceError("This confirmation_token has expired. Please run prepare_order again.", code="TOKEN_EXPIRED", status_code=410)
+
+    current_snapshot, _ = _validate_confirmation_context(db, user, conf, source)
+    db.query(OrderApproval).filter(
+        OrderApproval.confirmation_token == conf.token,
+        OrderApproval.user_id == user.id,
+        OrderApproval.used.is_(False),
+        OrderApproval.invalidated.is_(False),
+    ).update({OrderApproval.invalidated: True}, synchronize_session=False)
+
+    approval_token = f"apr_{secrets.token_urlsafe(32)}"
+    approval = OrderApproval(
+        token_hash=_approval_token_hash(approval_token),
+        confirmation_token=conf.token,
+        user_id=user.id,
+        checkout_snapshot_hash=_checkout_snapshot_hash(current_snapshot),
+        high_value_confirmed=high_value_confirmed,
+        expires_at=conf.expires_at,
+    )
+    db.add(approval)
+    db.commit()
+
+    return {
+        "approval_token": approval_token,
+        "confirmation_token": conf.token,
+        "expires_at": _ensure_utc(conf.expires_at).isoformat(),
     }
 
 
@@ -761,6 +1067,7 @@ def confirm_order(
     db: Session,
     user: User,
     confirmation_token: str,
+    approval_token: Optional[str] = None,
     high_value_confirmed: bool = False,
     source: str = "api",
 ) -> dict:
@@ -770,6 +1077,9 @@ def confirm_order(
             code="CONFIRMATION_REQUIRED",
             status_code=400,
         )
+
+    if db.get_bind().dialect.name == "sqlite":
+        db.connection().exec_driver_sql("BEGIN IMMEDIATE")
 
     conf = (
         db.query(OrderConfirmation)
@@ -798,21 +1108,76 @@ def confirm_order(
     if _ensure_utc(conf.expires_at) < datetime.now(timezone.utc):
         raise CommerceError("This confirmation_token has expired. Please run prepare_order again.", code="TOKEN_EXPIRED", status_code=410)
 
-    if conf.requires_high_value_confirm and not high_value_confirmed:
+    current_snapshot, rest = _validate_confirmation_context(db, user, conf, source)
+
+    if not approval_token or not approval_token.strip():
+        raise CommerceError(
+            "Explicit user approval is required after reviewing the order preview.",
+            code="APPROVAL_REQUIRED",
+            status_code=403,
+        )
+
+    approval = (
+        db.query(OrderApproval)
+        .filter(
+            OrderApproval.token_hash == _approval_token_hash(approval_token.strip()),
+            OrderApproval.confirmation_token == conf.token,
+            OrderApproval.user_id == user.id,
+        )
+        .first()
+    )
+    if not approval:
+        raise CommerceError("Invalid approval token for this order preview.", code="INVALID_APPROVAL", status_code=403)
+    if approval.used:
+        raise CommerceError("This approval token has already been used.", code="APPROVAL_USED", status_code=409)
+    if approval.invalidated:
+        raise CommerceError("This approval was invalidated because checkout details changed.", code="APPROVAL_INVALID", status_code=409)
+    if _ensure_utc(approval.expires_at) < datetime.now(timezone.utc):
+        raise CommerceError("This approval token has expired. Prepare and approve the order again.", code="APPROVAL_EXPIRED", status_code=410)
+    if approval.checkout_snapshot_hash != _checkout_snapshot_hash(current_snapshot):
+        raise CommerceError("Checkout details changed after approval. Prepare and approve the order again.", code="APPROVAL_INVALID", status_code=409)
+
+    if conf.requires_high_value_confirm and not (approval.high_value_confirmed and high_value_confirmed):
         raise CommerceError(
             f"Order total ₹{conf.total:.2f} exceeds ₹{settings.high_value_order_threshold}. "
-            "Explicit user confirmation is required (pass high_value_confirmed=true after user approves).",
+            "Explicit user confirmation is required during approval and placement.",
             code="HIGH_VALUE_CONFIRM_REQUIRED",
             status_code=422,
         )
 
-    rest = db.query(Restaurant).filter(Restaurant.id == conf.restaurant_id).first()
-    if not rest or not rest.is_open:
-        raise CommerceError(
-            f"Restaurant '{conf.restaurant_id}' is now closed. Order cancelled safely.",
-            code="RESTAURANT_CLOSED",
-            status_code=409,
+    approval_claimed = (
+        db.query(OrderApproval)
+        .filter(
+            OrderApproval.token_hash == approval.token_hash,
+            OrderApproval.user_id == user.id,
+            OrderApproval.confirmation_token == conf.token,
+            OrderApproval.used.is_(False),
+            OrderApproval.invalidated.is_(False),
+            OrderApproval.expires_at > datetime.now(timezone.utc),
+            OrderApproval.checkout_snapshot_hash == _checkout_snapshot_hash(current_snapshot),
         )
+        .update({OrderApproval.used: True}, synchronize_session=False)
+    )
+    if approval_claimed != 1:
+        db.rollback()
+        raise CommerceError("This approval is no longer valid.", code="APPROVAL_INVALID", status_code=409)
+
+    claimed = (
+        db.query(OrderConfirmation)
+        .filter(
+            OrderConfirmation.token == conf.token,
+            OrderConfirmation.user_id == user.id,
+            OrderConfirmation.used.is_(False),
+        )
+        .update(
+            {OrderConfirmation.used: True},
+            synchronize_session=False,
+        )
+    )
+    if claimed != 1:
+        db.rollback()
+        raise CommerceError("This confirmation_token has already been used.", code="TOKEN_USED", status_code=409)
+    conf.used = True
 
     now = datetime.now(timezone.utc)
     order_id = f"ORD-{secrets.token_hex(4).upper()}"
@@ -821,7 +1186,7 @@ def confirm_order(
         user_id=user.id,
         restaurant_id=rest.id,
         restaurant_name=rest.name,
-        status="CONFIRMED",
+        status="PLACED",
         delivery_address=conf.delivery_address,
         delivery_lat=conf.delivery_lat,
         delivery_lng=conf.delivery_lng,
@@ -830,7 +1195,7 @@ def confirm_order(
         delivery_fee=conf.delivery_fee,
         total=conf.total,
         eta_minutes=conf.eta_minutes,
-        status_history=[{"status": "CONFIRMED", "timestamp": now.isoformat(), "note": "Order confirmed by user."}],
+        status_history=[{"status": "PLACED", "timestamp": now.isoformat(), "note": "Order confirmed by user."}],
         created_at=now,
         updated_at=now,
     )
@@ -849,7 +1214,6 @@ def confirm_order(
             )
         )
 
-    conf.used = True
     # Clear user's cart after order placement
     cart = get_or_create_cart(db, user)
     db.query(CartItem).filter(CartItem.cart_id == cart.id).delete()
@@ -871,27 +1235,47 @@ def confirm_order(
 
 def _auto_advance_order_if_due(order: Order, db: Session) -> None:
     """Deterministic time-based order simulator (no fragile background threads required!)."""
+    legacy_status = order.status == "CONFIRMED"
+    if legacy_status:
+        order.status = "PLACED"
+        order.status_history = [
+            {**entry, "status": "PLACED"} if entry.get("status") == "CONFIRMED" else entry
+            for entry in (order.status_history or [])
+        ]
+        if not order.status_history:
+            order.status_history = [
+                {
+                    "status": "PLACED",
+                    "timestamp": _ensure_utc(order.created_at).isoformat(),
+                    "note": "Order confirmed by user.",
+                }
+            ]
+
     if order.status in {"DELIVERED", "CANCELLED"}:
         return
     step_sec = max(5, settings.order_sim_step_seconds)
     created = _ensure_utc(order.created_at)
     elapsed = (datetime.now(timezone.utc) - created).total_seconds()
     target_idx = min(len(ORDER_LIFECYCLE) - 1, int(elapsed // step_sec))
-    current_idx = ORDER_LIFECYCLE.index(order.status) if order.status in ORDER_LIFECYCLE else 0
+    if order.status not in ORDER_LIFECYCLE:
+        raise CommerceError(
+            f"Order '{order.id}' has unknown status '{order.status}'.",
+            code="INVALID_ORDER_STATUS",
+            status_code=409,
+        )
+    current_idx = ORDER_LIFECYCLE.index(order.status)
     if target_idx > current_idx:
-        history = list(order.status_history or [])
         for idx in range(current_idx + 1, target_idx + 1):
             st = ORDER_LIFECYCLE[idx]
-            ts = (created + timedelta(seconds=idx * step_sec)).isoformat()
+            transition_time = created + timedelta(seconds=idx * step_sec)
             notes = {
+                "ACCEPTED": "Restaurant accepted your order.",
                 "PREPARING": "Kitchen has started preparing your food.",
                 "OUT_FOR_DELIVERY": "Delivery partner picked up your order.",
                 "DELIVERED": "Order delivered. Enjoy your meal!",
             }
-            history.append({"status": st, "timestamp": ts, "note": notes.get(st, st)})
-        order.status = ORDER_LIFECYCLE[target_idx]
-        order.status_history = history
-        order.updated_at = datetime.now(timezone.utc)
+            _transition_order(order, st, notes[st], transition_time)
+    if target_idx > current_idx or legacy_status:
         db.commit()
 
 
@@ -942,20 +1326,18 @@ def advance_order_status(db: Session, user: User, order_id: str) -> dict:
     order = db.query(Order).filter(Order.id == order_id.strip(), Order.user_id == user.id).first()
     if not order:
         raise CommerceError(f"Order '{order_id}' not found.", code="NOT_FOUND", status_code=404)
+    _auto_advance_order_if_due(order, db)
     if order.status in {"DELIVERED", "CANCELLED"}:
         return serialize_order(order, db)
     idx = ORDER_LIFECYCLE.index(order.status)
-    next_status = ORDER_LIFECYCLE[min(idx + 1, len(ORDER_LIFECYCLE) - 1)]
+    next_status = ORDER_LIFECYCLE[idx + 1]
     notes = {
+        "ACCEPTED": "Restaurant accepted your order (manual advance).",
         "PREPARING": "Kitchen has started preparing your food (manual advance).",
         "OUT_FOR_DELIVERY": "Delivery partner picked up your order (manual advance).",
         "DELIVERED": "Order delivered. Enjoy your meal!",
     }
-    history = list(order.status_history or [])
-    history.append({"status": next_status, "timestamp": datetime.now(timezone.utc).isoformat(), "note": notes.get(next_status, next_status)})
-    order.status = next_status
-    order.status_history = history
-    order.updated_at = datetime.now(timezone.utc)
+    _transition_order(order, next_status, notes[next_status])
     db.commit()
     db.refresh(order)
     return serialize_order(order, db)
@@ -966,17 +1348,13 @@ def cancel_order(db: Session, user: User, order_id: str) -> dict:
     if not order:
         raise CommerceError(f"Order '{order_id}' not found.", code="NOT_FOUND", status_code=404)
     _auto_advance_order_if_due(order, db)
-    if order.status != "CONFIRMED":
+    if order.status != "PLACED":
         raise CommerceError(
             f"Order '{order.id}' cannot be cancelled because it is already '{order.status}'.",
             code="CANNOT_CANCEL",
             status_code=409,
         )
-    history = list(order.status_history or [])
-    history.append({"status": "CANCELLED", "timestamp": datetime.now(timezone.utc).isoformat(), "note": "Cancelled by user."})
-    order.status = "CANCELLED"
-    order.status_history = history
-    order.updated_at = datetime.now(timezone.utc)
+    _transition_order(order, "CANCELLED", "Cancelled by user.")
     db.commit()
     db.refresh(order)
     return serialize_order(order, db)
