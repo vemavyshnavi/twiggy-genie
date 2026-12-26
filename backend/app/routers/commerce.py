@@ -60,6 +60,8 @@ def list_restaurants(
     open_only: bool = False,
     min_rating: Optional[float] = None,
     max_eta_minutes: Optional[int] = None,
+    veg: bool = False,
+    max_price: Optional[float] = Query(default=None, ge=0),
     limit: int = Query(default=60, ge=1, le=120),
     db: Session = Depends(get_db),
 ):
@@ -71,6 +73,8 @@ def list_restaurants(
         open_only=open_only,
         min_rating=min_rating,
         max_eta_minutes=max_eta_minutes,
+        veg=veg,
+        max_price=max_price,
         limit=limit,
     )
     return {"count": len(items), "restaurants": items}
@@ -226,11 +230,6 @@ def list_user_orders(user: User = Depends(get_current_user), db: Session = Depen
 @router.get("/orders/{order_id}")
 def get_user_order(order_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     return _handle(lambda: commerce.get_order(db=db, user=user, order_id=order_id))
-
-
-@router.post("/orders/{order_id}/advance")
-def advance_order(order_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    return _handle(lambda: commerce.advance_order_status(db=db, user=user, order_id=order_id))
 
 
 @router.post("/orders/{order_id}/cancel")

@@ -41,11 +41,11 @@ export function AuthScreen({ onAuth }: { onAuth: (user: User) => void }) {
     setError('')
     setLoading(true)
     try {
-      const res = await api.login('demo@twiggy.in', 'Twiggy@2026')
+      const res = await api.startDemo()
       setStoredToken(res.access_token)
       onAuth(res.user)
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Demo login failed')
+      setError(err instanceof Error ? err.message : 'Could not start the demo')
     } finally {
       setLoading(false)
     }
@@ -175,10 +175,10 @@ export function AuthScreen({ onAuth }: { onAuth: (user: User) => void }) {
                 onClick={handleDemoLogin}
                 className="w-full rounded-xl border-2 border-orange-200 bg-orange-50 py-2.5 text-sm font-semibold text-orange-700 transition hover:bg-orange-100"
               >
-                Enter Demo Account (veg · peanut allergy · Bengaluru)
+                Try the demo (veg · peanut allergy · Bengaluru)
               </button>
               <p className="text-center text-xs text-slate-400">
-                Credentials: <code>demo@twiggy.in</code> / <code>Twiggy@2026</code>
+                Creates a new account just for you. No password needed.
               </p>
             </form>
           ) : (

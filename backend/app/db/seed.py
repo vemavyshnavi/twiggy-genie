@@ -1,7 +1,7 @@
 """Idempotent database seeder using the bundled twiggy_genie_v1 dataset.
 
 Preserves exact dataset IDs (R001-R120, D0001-D3000) so automated tests
-always match cleanly. Also seeds a demo user and optional demo MCP token.
+always match cleanly. It creates no accounts: visitors get their own from POST /api/v1/auth/demo.
 """
 
 from __future__ import annotations
@@ -11,16 +11,14 @@ from pathlib import Path
 
 from sqlalchemy.orm import Session
 
-from app.auth.security import hash_api_token, hash_password
-from app.config import DATA_DIR, settings
-from app.db.models import ApiToken, AuditLog, Cart, Dish, Restaurant, User
+from app.config import DATA_DIR
+from app.db.models import AuditLog, Dish, Restaurant
 from app.db.session import Base, SessionLocal, engine
 from app.guardrails.safety import sanitize_untrusted_text
-from app.services.geo import get_city_defaults
 
 
 def seed_database(db: Session, data_dir: Path = DATA_DIR) -> dict:
-    """Seed restaurants, dishes, and demo user if not already present."""
+    """Seed restaurants and dishes if not already present."""
     Base.metadata.create_all(bind=engine)
 
     rest_count = db.query(Restaurant).count()
@@ -100,52 +98,12 @@ def seed_database(db: Session, data_dir: Path = DATA_DIR) -> dict:
         db.bulk_save_objects(batch)
         db.commit()
 
-    demo_user = None
-    if not settings.is_production:
-        # Keep the seeded demo identity local-only.
-        demo_user = db.query(User).filter(User.email == settings.demo_user_email).first()
-        if not demo_user:
-            lat, lng, label = get_city_defaults("Bengaluru")
-            demo_user = User(
-                email=settings.demo_user_email,
-                name="Vyshnavi (Demo)",
-                password_hash=hash_password(settings.demo_user_password),
-                diet="veg",
-                allergens=["peanut"],
-                city="Bengaluru",
-                address_label=label,
-                lat=lat,
-                lng=lng,
-                max_budget=400.0,
-            )
-            db.add(demo_user)
-            db.commit()
-            db.refresh(demo_user)
-            db.add(Cart(user_id=demo_user.id))
-            db.commit()
-
-        if demo_user and settings.demo_mcp_token:
-            tok_hash = hash_api_token(settings.demo_mcp_token)
-            existing_tok = db.query(ApiToken).filter(ApiToken.token_hash == tok_hash).first()
-            if not existing_tok:
-                db.add(
-                    ApiToken(
-                        user_id=demo_user.id,
-                        name="Demo MCP Key (Pre-seeded)",
-                        token_prefix=settings.demo_mcp_token[:12],
-                        token_hash=tok_hash,
-                        is_active=True,
-                    )
-                )
-                db.commit()
-
     return {
         "restaurants_total": db.query(Restaurant).count(),
         "dishes_total": db.query(Dish).count(),
         "seeded_restaurants": seeded_restaurants,
         "seeded_dishes": seeded_dishes,
         "injections_flagged": injections_flagged,
-        "demo_user_email": demo_user.email if demo_user else None,
     }
 
 

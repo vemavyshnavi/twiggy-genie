@@ -63,7 +63,7 @@ echo ""
 echo "[READY] Web App:  http://localhost:5173"
 echo "        API Docs: http://127.0.0.1:8000/docs"
 echo "        MCP URL:  http://127.0.0.1:8000/mcp"
-echo "        Demo:     demo@twiggy.in / Twiggy@2026"
+echo "        Demo:     press 'Try the demo' on the login page"
 echo "Press Ctrl+C to stop both servers."
 
 wait

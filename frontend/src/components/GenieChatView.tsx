@@ -69,11 +69,13 @@ export function GenieChatView({
   user,
   cart,
   onCartChange,
+  onUserUpdate,
   onOrderPlaced,
 }: {
   user: User
   cart: Cart
   onCartChange: (c: Cart) => void
+  onUserUpdate: (u: User) => void
   onOrderPlaced: (order: Order) => void
 }) {
   const [messages, setMessages] = useState<ChatMessage[]>([])
@@ -83,6 +85,8 @@ export function GenieChatView({
   const [chatMode, setChatMode] = useState<{ mode: string; model: string }>({ mode: 'local_fallback', model: '' })
   const [toast, setToast] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null)
   const [confirmation, setConfirmation] = useState<OrderConfirmation | null>(null)
+  // A preview from chat stays inside the chat, so the user can still type "yes".
+  const [previewInChat, setPreviewInChat] = useState(false)
   const [highValueChecked, setHighValueChecked] = useState(false)
   const [confirmingOrder, setConfirmingOrder] = useState(false)
   const [addressOverride, setAddressOverride] = useState(user.address_label)
@@ -99,7 +103,7 @@ export function GenieChatView({
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: 'smooth' })
-  }, [messages, liveTools, sending])
+  }, [messages, liveTools, sending, confirmation])
 
   const showToast = (kind: 'ok' | 'err', text: string) => {
     setToast({ kind, text })
@@ -112,6 +116,7 @@ export function GenieChatView({
     setInput('')
     setSending(true)
     setLiveTools([])
+    setConfirmation(null)
     setMessages((prev) => [...prev, { role: 'user', content: text, tool_calls: [] }])
 
     const collectedTools: ToolTrace[] = []
@@ -155,7 +160,12 @@ export function GenieChatView({
           ])
         } else if (ev.type === 'order_preview' && ev.confirmation) {
           setHighValueChecked(false)
+          setPreviewInChat(true)
           setConfirmation(ev.confirmation as OrderConfirmation)
+        } else if (ev.type === 'order_placed' && ev.order) {
+          showToast('ok', `Order ${(ev.order as Order).id} placed successfully!`)
+        } else if (ev.type === 'profile_update' && ev.user) {
+          onUserUpdate(ev.user as User)
         } else if (ev.type === 'cart_update' && ev.cart) {
           onCartChange(ev.cart as Cart)
         }
@@ -189,6 +199,7 @@ export function GenieChatView({
     try {
       const conf = await api.prepareOrder(addressOverride)
       setHighValueChecked(false)
+      setPreviewInChat(false)
       setConfirmation(conf)
     } catch (err) {
       showToast('err', err instanceof Error ? err.message : 'Cannot prepare order')
@@ -218,6 +229,84 @@ export function GenieChatView({
       setConfirmingOrder(false)
     }
   }
+
+  const previewCard = confirmation && (
+    <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 shadow-lg">
+      <div className="flex items-start justify-between">
+        <div>
+          <h3 className="text-lg font-bold text-slate-900">Confirm Your Order</h3>
+          <p className="text-xs text-slate-500">
+            Single-use token: <code>{confirmation.confirmation_token.slice(0, 16)}…</code>
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() => setConfirmation(null)}
+          className="rounded-lg p-1 text-slate-400 hover:bg-slate-100"
+        >
+          <X className="h-4 w-4" />
+        </button>
+      </div>
+
+      <div className="mt-4 space-y-2 rounded-xl border border-slate-100 bg-slate-50 p-3 text-sm">
+        <div className="flex items-center gap-2 text-xs text-slate-600">
+          <MapPin className="h-3.5 w-3.5 text-orange-500" />
+          <span>{confirmation.delivery_address}</span>
+        </div>
+        <div className="flex items-center gap-2 text-xs text-slate-600">
+          <Clock className="h-3.5 w-3.5 text-orange-500" />
+          <span>Estimated arrival: {confirmation.summary.eta_minutes} minutes</span>
+        </div>
+        <div className="border-t border-slate-200 pt-2 text-xs">
+          {confirmation.summary.items.map((it) => (
+            <div key={it.dish_id} className="flex justify-between py-0.5">
+              <span>
+                {it.quantity}× {it.name}
+              </span>
+              <span>₹{it.line_total.toFixed(2)}</span>
+            </div>
+          ))}
+        </div>
+        <div className="flex justify-between border-t border-slate-200 pt-2 font-bold text-slate-900">
+          <span>Total payable (incl. GST + delivery)</span>
+          <span>₹{confirmation.summary.total.toFixed(2)}</span>
+        </div>
+      </div>
+
+      {confirmation.requires_high_value_confirm && (
+        <label className="mt-4 flex cursor-pointer items-start gap-2.5 rounded-xl border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900">
+          <input
+            type="checkbox"
+            checked={highValueChecked}
+            onChange={(e) => setHighValueChecked(e.target.checked)}
+            className="mt-0.5"
+          />
+          <span>
+            <b>High-value spend safeguard:</b> This order exceeds ₹{confirmation.high_value_threshold}. I
+            explicitly confirm the total of <b>₹{confirmation.summary.total.toFixed(2)}</b> and delivery address.
+          </span>
+        </label>
+      )}
+
+      <div className="mt-5 flex gap-2">
+        <button
+          type="button"
+          onClick={() => setConfirmation(null)}
+          className="flex-1 rounded-xl border border-slate-200 py-2.5 text-sm font-semibold text-slate-600 hover:bg-slate-50"
+        >
+          Cancel
+        </button>
+        <button
+          type="button"
+          disabled={confirmingOrder || (confirmation.requires_high_value_confirm && !highValueChecked)}
+          onClick={handleConfirmOrder}
+          className="flex-1 rounded-xl bg-emerald-600 py-2.5 text-sm font-semibold text-white hover:bg-emerald-700 disabled:opacity-40"
+        >
+          {confirmingOrder ? 'Placing...' : 'Approve & Place Order'}
+        </button>
+      </div>
+    </div>
+  )
 
   return (
     <div className="grid h-[calc(100vh-5rem)] gap-4 lg:grid-cols-12">
@@ -330,6 +419,7 @@ export function GenieChatView({
               </div>
             </div>
           )}
+          {previewInChat && previewCard}
           <div ref={endRef} />
         </div>
 
@@ -487,84 +577,10 @@ export function GenieChatView({
         )}
       </div>
 
-      {/* Preview and explicit approval modal */}
-      {confirmation && (
+      {/* Preview opened from the cart button */}
+      {confirmation && !previewInChat && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-sm">
-          <div className="w-full max-w-md rounded-2xl bg-white p-6 shadow-2xl">
-            <div className="flex items-start justify-between">
-              <div>
-                <h3 className="text-lg font-bold text-slate-900">Confirm Your Order</h3>
-                <p className="text-xs text-slate-500">
-                  Single-use token: <code>{confirmation.confirmation_token.slice(0, 16)}…</code>
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setConfirmation(null)}
-                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-
-            <div className="mt-4 space-y-2 rounded-xl border border-slate-100 bg-slate-50 p-3 text-sm">
-              <div className="flex items-center gap-2 text-xs text-slate-600">
-                <MapPin className="h-3.5 w-3.5 text-orange-500" />
-                <span>{confirmation.delivery_address}</span>
-              </div>
-              <div className="flex items-center gap-2 text-xs text-slate-600">
-                <Clock className="h-3.5 w-3.5 text-orange-500" />
-                <span>Estimated arrival: {confirmation.summary.eta_minutes} minutes</span>
-              </div>
-              <div className="border-t border-slate-200 pt-2 text-xs">
-                {confirmation.summary.items.map((it) => (
-                  <div key={it.dish_id} className="flex justify-between py-0.5">
-                    <span>
-                      {it.quantity}× {it.name}
-                    </span>
-                    <span>₹{it.line_total.toFixed(2)}</span>
-                  </div>
-                ))}
-              </div>
-              <div className="flex justify-between border-t border-slate-200 pt-2 font-bold text-slate-900">
-                <span>Total payable (incl. GST + delivery)</span>
-                <span>₹{confirmation.summary.total.toFixed(2)}</span>
-              </div>
-            </div>
-
-            {confirmation.requires_high_value_confirm && (
-              <label className="mt-4 flex cursor-pointer items-start gap-2.5 rounded-xl border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900">
-                <input
-                  type="checkbox"
-                  checked={highValueChecked}
-                  onChange={(e) => setHighValueChecked(e.target.checked)}
-                  className="mt-0.5"
-                />
-                <span>
-                  <b>High-value spend safeguard:</b> This order exceeds ₹{confirmation.high_value_threshold}. I
-                  explicitly confirm the total of <b>₹{confirmation.summary.total.toFixed(2)}</b> and delivery address.
-                </span>
-              </label>
-            )}
-
-            <div className="mt-5 flex gap-2">
-              <button
-                type="button"
-                onClick={() => setConfirmation(null)}
-                className="flex-1 rounded-xl border border-slate-200 py-2.5 text-sm font-semibold text-slate-600 hover:bg-slate-50"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                disabled={confirmingOrder || (confirmation.requires_high_value_confirm && !highValueChecked)}
-                onClick={handleConfirmOrder}
-                className="flex-1 rounded-xl bg-emerald-600 py-2.5 text-sm font-semibold text-white hover:bg-emerald-700 disabled:opacity-40"
-              >
-                {confirmingOrder ? 'Placing...' : 'Approve & Place Order'}
-              </button>
-            </div>
-          </div>
+          {previewCard}
         </div>
       )}
     </div>

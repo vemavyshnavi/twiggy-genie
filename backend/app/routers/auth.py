@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import secrets
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -15,6 +17,7 @@ from app.auth.security import (
     hash_password,
     verify_password,
 )
+from app.config import settings
 from app.db.models import ApiToken, Cart, User
 from app.db.session import get_db
 from app.guardrails.safety import looks_like_injected_address, normalize_allergens
@@ -103,6 +106,35 @@ def register(payload: RegisterRequest, db: Session = Depends(get_db)):
     db.add(Cart(user_id=user.id))
     db.commit()
 
+    token = create_access_token(user.id, user.email)
+    return {"access_token": token, "token_type": "bearer", "user": serialize_user(user)}
+
+
+@router.post("/demo", status_code=status.HTTP_201_CREATED)
+def create_demo_user(db: Session = Depends(get_db)):
+    """Give each visitor their own new demo account. There is no shared login or password to leak."""
+    hour_ago = datetime.now(timezone.utc) - timedelta(hours=1)
+    recent = db.query(User).filter(User.email.like("demo\\_%@twiggy.local", escape="\\"), User.created_at > hour_ago)
+    if recent.count() >= settings.demo_users_per_hour:
+        raise HTTPException(status_code=429, detail="Too many demo accounts right now. Please register instead.")
+
+    lat, lng, address = get_city_defaults("Bengaluru")
+    user = User(
+        email=f"demo_{secrets.token_hex(12)}@twiggy.local",
+        name="Demo Guest",
+        password_hash="!",  # not a bcrypt hash, so no password can ever log in to this account
+        diet="veg",
+        allergens=["peanut"],
+        city="Bengaluru",
+        address_label=address,
+        lat=lat,
+        lng=lng,
+    )
+    db.add(user)
+    db.flush()
+    db.add(Cart(user_id=user.id))
+    db.commit()
+    db.refresh(user)
     token = create_access_token(user.id, user.email)
     return {"access_token": token, "token_type": "bearer", "user": serialize_user(user)}
 

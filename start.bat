@@ -67,7 +67,7 @@ timeout /t 3 /nobreak >nul
 
 echo.
 echo [READY] Opening http://localhost:5173 in your browser...
-echo         Demo login: demo@twiggy.in / Twiggy@2026
+echo         Demo:     press "Try the demo" on the login page
 echo         API docs:   http://127.0.0.1:8000/docs
 echo         MCP URL:    http://127.0.0.1:8000/mcp
 echo.

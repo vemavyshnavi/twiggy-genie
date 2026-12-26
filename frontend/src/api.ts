@@ -54,6 +54,7 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ email, password }),
     }),
+  startDemo: () => apiFetch<{ access_token: string; user: User }>('/api/v1/auth/demo', { method: 'POST' }),
   register: (data: {
     email: string
     name: string
@@ -132,7 +133,6 @@ export const api = {
       body: JSON.stringify({ confirmation_token, approval_token, high_value_confirmed }),
     }),
   listOrders: () => apiFetch<{ orders: Order[] }>('/api/v1/orders'),
-  advanceOrder: (id: string) => apiFetch<Order>(`/api/v1/orders/${encodeURIComponent(id)}/advance`, { method: 'POST' }),
   cancelOrder: (id: string) => apiFetch<Order>(`/api/v1/orders/${encodeURIComponent(id)}/cancel`, { method: 'POST' }),
 
   // Chat

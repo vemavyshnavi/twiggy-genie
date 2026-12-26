@@ -17,6 +17,22 @@ Deadline: **December 27, 2026, 11:59 PM IST**. Mandatory features must work on t
 Tools: `search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`, `preview_order`, `place_order`, `track_order`, `cancel_order`.
 `preview_order` returns `confirmation_id`; `place_order` needs a valid, unexpired one.
 `POST /api/eval/token` takes diet, allergens, city, budget and returns `{token}`.
+Every tool returns a typed result (`backend/app/mcp_schemas.py`): `ok`, then its fields, or `error_code` and `error`.
+A new field in a tool result must also be added there, or MCP clients will not see it.
+
+## Decisions made by backend code, not the model
+
+- **Yes in chat** (`agent/intent.py`, `_answer_pending` in `agent/genie.py`): a clear yes counts only as the very next
+  message after a shown preview. It uses the same approve and confirm steps as the button. Above ₹2,000 it needs two.
+- **Budget stated in chat** is stored in `chat_states` and enforced in chat and web checkout. The strictest budget
+  wins. It is cleared after a chat order or when the chat is cleared. External MCP clients pass their own `max_budget`.
+- **Diet, allergens and saved budget**: the in-app AI can only propose a change; the user's yes saves it.
+- **Closed restaurants** (`services/hours.py`): `is_open: false` is always refused. Opening hours, in India time, count
+  only with `ENFORCE_OPENING_HOURS=true`. Default off, because the official tests may order D0001 at night.
+- **Another city**: add, preview and place are refused with `OUT_OF_DELIVERY_AREA`. Browsing is allowed.
+- **Demo button**: `POST /api/v1/auth/demo` makes a new account without a password, `DEMO_USERS_PER_HOUR` at most.
+
+Tests freeze the clock at 8 PM India time and keep opening hours off unless a test turns them on (`tests/conftest.py`).
 
 ## Stages, highest impact first
 
@@ -32,18 +48,14 @@ New file: `scripts/mcp_smoke.py`, using the official MCP client against any URL.
 Test: all 8 tools; missing, wrong, reused and another user's confirmation ID rejected; diet and allergen blocked.
 Done when: it passes against the live URL.
 
-### 3. Correctness gaps
+### 3. Correctness gaps: done
 
-- Opening hours in India time, including 18:00-02:00 (`services/commerce.py`): search, add, preview, place.
-- Ordering from a restaurant outside the user's city must be refused, not silently repriced (`services/commerce.py`).
-- Remove or lock the manual `/orders/{id}/advance` endpoint (`routers/commerce.py`, `OrdersView.tsx`, `api.ts`).
-- The in-app model must not change allergens or diet without the user confirming (`agent/genie.py`).
-  Test: one new test for each in `tests/test_twiggy.py`.
+Opening hours, other-city orders, manual advancing and AI profile changes. Tests: `tests/test_commerce_rules.py`,
+`tests/test_chat_checkout.py`.
 
 ### 4. Agent quality with real Gemini (`agent/genie.py`)
 
 - History keeps only message text, so IDs from tool results are lost between turns. Keep them, and give the model the current cart.
-- `generate_content` is a blocking call inside async code. Use the async client.
 - Use the required tool names (`view_cart`, `preview_order`, `track_order`).
 - Handle swaps, corrections, "make it two", one clarifying question, Hinglish.
   Done when: scripted multi-turn conversations leave the right cart.

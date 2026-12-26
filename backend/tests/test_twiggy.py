@@ -5,10 +5,6 @@ from __future__ import annotations
 import json
 import os
 import sys
-import asyncio
-import socket
-import subprocess
-import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -179,7 +175,8 @@ def test_allergen_and_jain_guardrails(client: TestClient):
     assert r2.json()["detail"]["code"] == "SAFETY_VIOLATION"
 
 
-def test_two_step_confirmation_budget_and_high_value(client: TestClient):
+def test_two_step_confirmation_budget_and_high_value(client: TestClient, monkeypatch):
+    monkeypatch.setattr(commerce.settings, "order_sim_step_seconds", 86400)
     headers, _ = _register_and_headers(client, "checkout@test.in", diet="veg", allergens=[])
     # D0001 is veg, Mysore Masala Dosa, price ₹343 at open R001
     r_add = client.post("/api/v1/cart/items", json={"dish_id": "D0001", "quantity": 1}, headers=headers)
@@ -235,9 +232,8 @@ def test_two_step_confirmation_budget_and_high_value(client: TestClient):
     )
     assert r_reuse.status_code == 409
 
-    # Advance & cancel lifecycle
-    r_adv = client.post(f"/api/v1/orders/{order_id}/advance", headers=headers)
-    assert r_adv.json()["status"] == "ACCEPTED"
+    _let_time_pass(order_id, 1)
+    assert client.get(f"/api/v1/orders/{order_id}", headers=headers).json()["status"] == "ACCEPTED"
     # Cancellation is no longer allowed after the order has been accepted.
     r_cancel = client.post(f"/api/v1/orders/{order_id}/cancel", headers=headers)
     assert r_cancel.status_code == 409
@@ -418,136 +414,84 @@ def test_required_mcp_aliases_and_confirmation_id_contract(client: TestClient, m
     assert tracked["ok"] is True
     assert tracked["order"]["status"] == "PLACED"
 
-    headers = {"Authorization": f"Bearer {token}"}
-    for expected_status in ("ACCEPTED", "PREPARING", "OUT_FOR_DELIVERY", "DELIVERED"):
-        advanced = client.post(f"/api/v1/orders/{order_id}/advance", headers=headers)
-        assert advanced.status_code == 200
-        assert advanced.json()["status"] == expected_status
+    for steps, expected_status in enumerate(("ACCEPTED", "PREPARING", "OUT_FOR_DELIVERY", "DELIVERED"), start=1):
+        _let_time_pass(order_id, steps)
         tracked = execute_mcp_tool_for_user("track_order", {"order_id": order_id}, uid)
         assert tracked["ok"] is True
         assert tracked["order"]["status"] == expected_status
 
 
 @pytest.mark.asyncio
-async def test_real_streamable_http_mcp_contract():
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.bind(("127.0.0.1", 0))
-    port = sock.getsockname()[1]
-    sock.close()
-
-    process = subprocess.Popen(
-        [
-            sys.executable,
-            "-m",
-            "uvicorn",
-            "app.main:app",
-            "--host",
-            "127.0.0.1",
-            "--port",
-            str(port),
-            "--log-level",
-            "error",
-        ],
-        cwd=str(BACKEND_DIR),
-        env=os.environ.copy(),
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-
-    base_url = f"http://127.0.0.1:{port}"
-
-    try:
-        async with httpx.AsyncClient(timeout=5) as bootstrap_client:
-            deadline = time.monotonic() + 10
-            while time.monotonic() < deadline:
-                if process.poll() is not None:
-                    stderr = process.stderr.read() if process.stderr else ""
-                    pytest.fail(f"Uvicorn MCP server exited early:\n{stderr}")
-                try:
-                    health = await bootstrap_client.get(f"{base_url}/health")
-                    if health.status_code == 200:
-                        break
-                except Exception:
-                    pass
-                await asyncio.sleep(0.1)
-            else:
-                pytest.fail("Timed out waiting for the real MCP server")
-
-            eval_resp = await bootstrap_client.post(
-                f"{base_url}/api/eval/token",
-                json={
-                    "diet": "veg",
-                    "allergens": ["peanut"],
-                    "city": "Bengaluru",
-                    "budget": 1000,
-                },
-            )
-            assert eval_resp.status_code == 200, eval_resp.text
-            token = eval_resp.json()["token"]
-
-        async with httpx.AsyncClient(
-            headers={
-                "Authorization": f"Bearer {token}",
-                "Accept": "application/json, text/event-stream",
+async def test_real_streamable_http_mcp_contract(live_server):
+    base_url = live_server
+    async with httpx.AsyncClient(timeout=5) as bootstrap_client:
+        eval_resp = await bootstrap_client.post(
+            f"{base_url}/api/eval/token",
+            json={
+                "diet": "veg",
+                "allergens": ["peanut"],
+                "city": "Bengaluru",
+                "budget": 1000,
             },
-            timeout=30,
-        ) as http_client:
-            async with streamable_http_client(
-                f"{base_url}/mcp",
-                http_client=http_client,
-            ) as (read_stream, write_stream):
-                async with ClientSession(read_stream, write_stream) as session:
-                    await session.initialize()
+        )
+        assert eval_resp.status_code == 200, eval_resp.text
+        token = eval_resp.json()["token"]
 
-                    tools_result = await session.list_tools()
-                    tool_names = {tool.name for tool in tools_result.tools}
-                    required = {
-                        "search_restaurants",
-                        "get_menu",
-                        "add_to_cart",
-                        "view_cart",
-                        "preview_order",
-                        "place_order",
-                        "track_order",
-                        "cancel_order",
-                    }
-                    assert required.issubset(tool_names)
+    async with httpx.AsyncClient(
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/json, text/event-stream",
+        },
+        timeout=30,
+    ) as http_client:
+        async with streamable_http_client(
+            f"{base_url}/mcp",
+            http_client=http_client,
+        ) as (read_stream, write_stream):
+            async with ClientSession(read_stream, write_stream) as session:
+                await session.initialize()
 
-                    search_result = await session.call_tool("search_restaurants", {"open_only": True, "limit": 5})
-                    search_payload = json.loads(search_result.content[0].text)
-                    assert search_payload["ok"] is True
-                    assert search_payload["count"] >= 0
+                tools_result = await session.list_tools()
+                tool_names = {tool.name for tool in tools_result.tools}
+                required = {
+                    "search_restaurants",
+                    "get_menu",
+                    "add_to_cart",
+                    "view_cart",
+                    "preview_order",
+                    "place_order",
+                    "track_order",
+                    "cancel_order",
+                }
+                assert required.issubset(tool_names)
 
-                    add_result = await session.call_tool(
-                        "add_to_cart",
-                        {"dish_id": "D0001", "quantity": 1},
-                    )
-                    add_payload = json.loads(add_result.content[0].text)
-                    assert add_payload["ok"] is True
+                search_result = await session.call_tool("search_restaurants", {"open_only": True, "limit": 5})
+                search_payload = json.loads(search_result.content[0].text)
+                assert search_payload["ok"] is True
+                assert search_payload["count"] >= 0
 
-                    preview_result = await session.call_tool("preview_order", {})
-                    preview_payload = json.loads(preview_result.content[0].text)
-                    assert preview_payload["ok"] is True
-                    confirmation_id = preview_payload["confirmation_id"]
-                    assert confirmation_id
+                add_result = await session.call_tool(
+                    "add_to_cart",
+                    {"dish_id": "D0001", "quantity": 1},
+                )
+                add_payload = json.loads(add_result.content[0].text)
+                assert add_payload["ok"] is True
 
-                    assert not tool_names & {"approve_order", "confirm_order"}
+                preview_result = await session.call_tool("preview_order", {})
+                preview_payload = json.loads(preview_result.content[0].text)
+                assert preview_payload["ok"] is True
+                confirmation_id = preview_payload["confirmation_id"]
+                assert confirmation_id
 
-                    place_result = await session.call_tool(
-                        "place_order",
-                        {"confirmation_id": confirmation_id},
-                    )
-                    place_payload = json.loads(place_result.content[0].text)
-                    assert place_payload["ok"] is True
-                    assert place_payload["order"]["id"].startswith("ORD-")
-    finally:
-        process.terminate()
-        try:
-            process.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait(timeout=10)
+                assert not tool_names & {"approve_order", "confirm_order"}
+
+                place_result = await session.call_tool(
+                    "place_order",
+                    {"confirmation_id": confirmation_id},
+                )
+                place_payload = json.loads(place_result.content[0].text)
+                assert place_payload["ok"] is True
+                assert place_payload["order"]["id"].startswith("ORD-")
 
 
 def test_eggetarian_mcp_normalization(client: TestClient):
@@ -876,6 +820,14 @@ def test_mcp_saved_budget_matches_rest_budget_rule(client: TestClient):
     assert mcp_preview["details"]["applicable_budget"] == 400
 
 
+def _let_time_pass(order_id: str, steps: int) -> None:
+    """Age an order so the simulator moves it on. Needs order_sim_step_seconds = 86400."""
+    with SessionLocal() as db:
+        order = db.query(Order).filter(Order.id == order_id).one()
+        order.created_at = datetime.now(timezone.utc) - timedelta(days=steps, seconds=60)
+        db.commit()
+
+
 def _checkout_headers(client: TestClient) -> dict:
     response = client.post(
         "/api/eval/token",
@@ -891,7 +843,7 @@ def _equal_price_open_veg_dishes():
         dishes = (
             db.query(Dish)
             .join(Restaurant)
-            .filter(Dish.veg_type == "veg", Restaurant.is_open.is_(True))
+            .filter(Dish.veg_type == "veg", Restaurant.is_open.is_(True), Restaurant.city == "Bengaluru")
             .order_by(Dish.restaurant_id, Dish.id)
             .all()
         )
@@ -982,8 +934,9 @@ def test_order_lifecycle_valid_transitions_and_rejects_skips(client: TestClient,
         db.close()
 
     expected_statuses = ("ACCEPTED", "PREPARING", "OUT_FOR_DELIVERY", "DELIVERED")
-    for expected_status in expected_statuses:
-        advanced = client.post(f"/api/v1/orders/{order_id}/advance", headers=headers)
+    for steps, expected_status in enumerate(expected_statuses, start=1):
+        _let_time_pass(order_id, steps)
+        advanced = client.get(f"/api/v1/orders/{order_id}", headers=headers)
         assert advanced.status_code == 200, advanced.text
         assert advanced.json()["status"] == expected_status
 
@@ -991,7 +944,7 @@ def test_order_lifecycle_valid_transitions_and_rejects_skips(client: TestClient,
         "PLACED",
         *expected_statuses,
     ]
-    assert client.post(f"/api/v1/orders/{order_id}/advance", headers=headers).json()["status"] == "DELIVERED"
+    assert client.post(f"/api/v1/orders/{order_id}/advance", headers=headers).status_code in (404, 405)
 
     db = SessionLocal()
     try:
@@ -1052,10 +1005,8 @@ def test_order_cancellation_is_only_allowed_while_placed(client: TestClient, mon
     ]
 
     active_order = _place_order(client, headers)
-    accepted = client.post(
-        f"/api/v1/orders/{active_order['id']}/advance",
-        headers=headers,
-    )
+    _let_time_pass(active_order["id"], 1)
+    accepted = client.get(f"/api/v1/orders/{active_order['id']}", headers=headers)
     assert accepted.json()["status"] == "ACCEPTED"
     rejected = client.post(
         f"/api/v1/orders/{active_order['id']}/cancel",
@@ -1064,11 +1015,9 @@ def test_order_cancellation_is_only_allowed_while_placed(client: TestClient, mon
     assert rejected.status_code == 409
     assert rejected.json()["detail"]["code"] == "CANNOT_CANCEL"
 
-    for expected_status in ("PREPARING", "OUT_FOR_DELIVERY", "DELIVERED"):
-        advanced = client.post(
-            f"/api/v1/orders/{active_order['id']}/advance",
-            headers=headers,
-        )
+    for steps, expected_status in enumerate(("PREPARING", "OUT_FOR_DELIVERY", "DELIVERED"), start=2):
+        _let_time_pass(active_order["id"], steps)
+        advanced = client.get(f"/api/v1/orders/{active_order['id']}", headers=headers)
         assert advanced.json()["status"] == expected_status
         rejected = client.post(
             f"/api/v1/orders/{active_order['id']}/cancel",
@@ -1151,6 +1100,7 @@ def test_confirmation_rejects_restaurant_change_after_preview(client: TestClient
                 Dish.veg_type == "veg",
                 Restaurant.is_open.is_(True),
                 Dish.restaurant_id != "R001",
+                Restaurant.city == "Bengaluru",
             )
             .first()
         )
@@ -1208,7 +1158,7 @@ def test_confirmation_revalidates_diet_changed_after_preview(client: TestClient)
         dish = (
             db.query(Dish)
             .join(Restaurant)
-            .filter(Dish.veg_type == "nonveg", Restaurant.is_open.is_(True))
+            .filter(Dish.veg_type == "nonveg", Restaurant.is_open.is_(True), Restaurant.city == "Bengaluru")
             .first()
         )
         assert dish is not None
@@ -1237,7 +1187,7 @@ def test_confirmation_revalidates_allergens_added_after_preview(client: TestClie
         dish = (
             db.query(Dish)
             .join(Restaurant)
-            .filter(Dish.allergens.is_not(None), Restaurant.is_open.is_(True))
+            .filter(Dish.allergens.is_not(None), Restaurant.is_open.is_(True), Restaurant.city == "Bengaluru")
             .all()
         )
         selected = next((candidate for candidate in dish if candidate.allergens), None)

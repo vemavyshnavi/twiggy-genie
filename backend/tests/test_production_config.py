@@ -23,9 +23,6 @@ def _settings(app_env: str) -> Settings:
         _env_file=None,
         app_env=app_env,
         jwt_secret=secrets.token_urlsafe(32) if app_env == "production" else DEVELOPMENT_JWT_SECRET,
-        demo_user_email="local-demo@example.test",
-        demo_user_password="local-test-password",
-        demo_mcp_token="twg_local_test_token",
     )
 
 
@@ -110,39 +107,16 @@ def test_sqlite_relative_database_url_remains_supported():
     assert settings.resolved_database_url == f"sqlite:///{(BACKEND_DIR / 'twiggy.db').as_posix()}"
 
 
-def _seed_demo_for_environment(tmp_path: Path, monkeypatch, app_env: str) -> tuple[int, int, str | None]:
+def test_seeding_creates_no_accounts_or_tokens(tmp_path, monkeypatch):
     (tmp_path / "restaurants.json").write_text(json.dumps([]), encoding="utf-8")
     (tmp_path / "dishes.json").write_text(json.dumps([]), encoding="utf-8")
 
     engine = create_engine("sqlite://")
     monkeypatch.setattr(seed, "engine", engine)
-    monkeypatch.setattr(seed, "settings", _settings(app_env))
-    session_factory = sessionmaker(bind=engine)
     try:
-        with session_factory() as db:
-            summary = seed.seed_database(db, data_dir=tmp_path)
-            user_count = db.query(User).count()
-            token_count = db.query(ApiToken).count()
-        return user_count, token_count, summary["demo_user_email"]
+        with sessionmaker(bind=engine)() as db:
+            seed.seed_database(db, data_dir=tmp_path)
+            assert db.query(User).count() == 0
+            assert db.query(ApiToken).count() == 0
     finally:
         engine.dispose()
-
-
-def test_production_seeding_does_not_create_demo_user_or_token(tmp_path, monkeypatch):
-    user_count, token_count, demo_user_email = _seed_demo_for_environment(
-        tmp_path, monkeypatch, "production"
-    )
-
-    assert user_count == 0
-    assert token_count == 0
-    assert demo_user_email is None
-
-
-def test_development_seeding_still_creates_demo_user_and_token(tmp_path, monkeypatch):
-    user_count, token_count, demo_user_email = _seed_demo_for_environment(
-        tmp_path, monkeypatch, "development"
-    )
-
-    assert user_count == 1
-    assert token_count == 1
-    assert demo_user_email == "local-demo@example.test"

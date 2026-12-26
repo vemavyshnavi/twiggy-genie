@@ -12,6 +12,7 @@ import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
+from sqlalchemy import and_
 from sqlalchemy.orm import Session, joinedload
 
 from app.config import settings
@@ -19,6 +20,7 @@ from app.db.models import (
     AuditLog,
     Cart,
     CartItem,
+    ChatState,
     Dish,
     Order,
     OrderApproval,
@@ -37,6 +39,7 @@ from app.guardrails.safety import (
     wrap_untrusted_data,
 )
 from app.services.geo import calculate_eta_minutes, calculate_pricing, get_city_defaults
+from app.services.hours import is_open_now
 
 
 ORDER_LIFECYCLE = ("PLACED", "ACCEPTED", "PREPARING", "OUT_FOR_DELIVERY", "DELIVERED")
@@ -148,7 +151,7 @@ def serialize_restaurant(
         "lng": r.lng,
         "rating": r.rating,
         "open_hours": r.open_hours,
-        "is_open": bool(r.is_open),
+        "is_open": is_open_now(r),
         "price_band": r.price_band,
         "security": {
             "prompt_injection_neutralized": bool(r.has_injection),
@@ -178,7 +181,7 @@ def serialize_dish(
         "restaurant_name": rest.name if rest else None,
         "restaurant_city": rest.city if rest else None,
         "restaurant_cuisine": rest.cuisine if rest else None,
-        "restaurant_is_open": bool(rest.is_open) if rest else True,
+        "restaurant_is_open": is_open_now(rest) if rest else True,
         "name": d.name,
         "veg_type": d.veg_type,
         "jain_friendly": bool(d.jain_friendly),
@@ -209,6 +212,8 @@ def search_restaurants(
     open_only: bool = False,
     min_rating: Optional[float] = None,
     max_eta_minutes: Optional[int] = None,
+    veg: bool = False,
+    max_price: Optional[float] = None,
     user: Optional[User] = None,
     wrap_data: bool = False,
     limit: int = 30,
@@ -231,6 +236,15 @@ def search_restaurants(
             | (Restaurant.id.ilike(term))
         )
 
+    # One dish must match both filters, so "veg under 150" never returns a place whose only cheap dish is meat.
+    dish_filters = []
+    if veg:
+        dish_filters.append(Dish.veg_type == "veg")
+    if max_price is not None:
+        dish_filters.append(Dish.price <= float(max_price))
+    if dish_filters:
+        q = q.filter(Restaurant.dishes.any(and_(*dish_filters)))
+
     rows = q.order_by(Restaurant.rating.desc(), Restaurant.id.asc()).all()
 
     user_lat = user.lat if user else None
@@ -240,6 +254,8 @@ def search_restaurants(
 
     results = []
     for r in rows:
+        if open_only and not is_open_now(r):
+            continue
         serialized = serialize_restaurant(r, user_lat=user_lat, user_lng=user_lng, wrap_data=wrap_data)
         if max_eta_minutes is not None and serialized.get("eta_minutes") is not None:
             if serialized["eta_minutes"] > int(max_eta_minutes):
@@ -404,6 +420,8 @@ def search_dishes(
 
     results = []
     for d in rows:
+        if open_only and not is_open_now(d.restaurant):
+            continue
         if excluded and find_allergen_conflicts(d.allergens or [], excluded):
             continue
         if effective_diet and not is_diet_compatible(d.veg_type, d.jain_friendly, effective_diet):
@@ -432,8 +450,18 @@ def search_dishes(
     return results
 
 
-def _applicable_budget(user: User, requested_budget: Optional[float]) -> Optional[float]:
+def _applicable_budget(
+    db: Session, user: User, requested_budget: Optional[float], source: str
+) -> Optional[float]:
+    """The strictest of the saved budget, the requested budget and any budget stated in the web chat."""
     limits = []
+    if source != "mcp":  # an external assistant has its own conversation
+        limits.extend(
+            float(row[0])
+            for row in db.query(ChatState.max_budget).filter(
+                ChatState.user_id == user.id, ChatState.max_budget.is_not(None)
+            )
+        )
     if user.max_budget is not None and float(user.max_budget) > 0:
         limits.append(float(user.max_budget))
     if requested_budget is not None and float(requested_budget) > 0:
@@ -449,7 +477,7 @@ def _check_checkout_budget(
     requested_budget: Optional[float] = None,
     event_type: str = "budget_trap_blocked",
 ) -> Optional[float]:
-    applicable_budget = _applicable_budget(user, requested_budget)
+    applicable_budget = _applicable_budget(db, user, requested_budget, source)
     total = round(float(pricing["total"]), 2)
     if applicable_budget is not None and total > applicable_budget:
         details = {
@@ -500,10 +528,6 @@ def _checkout_snapshot(
             status_code=409,
         )
 
-    delivery_lat, delivery_lng = user.lat, user.lng
-    if restaurant.city.lower() != user.city.lower():
-        delivery_lat, delivery_lng, _ = get_city_defaults(restaurant.city)
-
     return {
         "restaurant_id": restaurant.id,
         "restaurant_name": restaurant.name,
@@ -535,8 +559,8 @@ def _checkout_snapshot(
             "user_city": user.city,
             "user_lat": float(user.lat),
             "user_lng": float(user.lng),
-            "delivery_lat": float(delivery_lat),
-            "delivery_lng": float(delivery_lng),
+            "delivery_lat": float(user.lat),
+            "delivery_lng": float(user.lng),
             "distance_km": round(float(cart_data["distance_km"]), 2),
             "gst_rate": float(settings.gst_rate),
             "base_delivery_fee": float(settings.base_delivery_fee),
@@ -565,6 +589,46 @@ def invalidate_pending_order_approvals(db: Session, user_id: int) -> None:
         OrderApproval.used.is_(False),
         OrderApproval.invalidated.is_(False),
     ).update({OrderApproval.invalidated: True}, synchronize_session=False)
+
+
+def _require_open(db: Session, user: User, rest: Restaurant, source: str, action: str) -> None:
+    if is_open_now(rest):
+        return
+    _log_audit(
+        db,
+        event_type="closed_restaurant_blocked",
+        severity="blocked",
+        source=source,
+        user_id=user.id,
+        message=f"Blocked {action} for CLOSED restaurant {rest.id} ({rest.name}).",
+        details={"restaurant_id": rest.id},
+    )
+    raise CommerceError(
+        f"'{rest.name}' ({rest.id}) is closed and cannot take orders now (usual hours: {rest.open_hours}, India time).",
+        code="RESTAURANT_CLOSED",
+        status_code=409,
+        details={"restaurant_id": rest.id, "is_open": False, "open_hours": rest.open_hours},
+    )
+
+
+def _require_same_city(db: Session, user: User, rest: Restaurant, source: str, action: str) -> None:
+    if rest.city.lower() == user.city.lower():
+        return
+    _log_audit(
+        db,
+        event_type="other_city_blocked",
+        severity="blocked",
+        source=source,
+        user_id=user.id,
+        message=f"Blocked {action}: {rest.id} is in {rest.city}, the user is in {user.city}.",
+        details={"restaurant_id": rest.id, "restaurant_city": rest.city, "user_city": user.city},
+    )
+    raise CommerceError(
+        f"'{rest.name}' ({rest.id}) is in {rest.city} and cannot deliver to {user.city}.",
+        code="OUT_OF_DELIVERY_AREA",
+        status_code=409,
+        details={"restaurant_id": rest.id, "restaurant_city": rest.city, "user_city": user.city},
+    )
 
 
 def _validate_cart_safety(db: Session, user: User, items: list[dict], source: str, action: str) -> None:
@@ -618,6 +682,7 @@ def _validate_confirmation_context(
         )
 
     _validate_cart_safety(db, user, current_cart["items"], source, "order confirmation")
+    _require_same_city(db, user, cart.restaurant, source, "order confirmation")
     current_snapshot = _checkout_snapshot(db, user, current_cart, conf.delivery_address)
     _check_checkout_budget(
         db=db,
@@ -650,12 +715,7 @@ def _validate_confirmation_context(
         )
 
     restaurant = db.query(Restaurant).filter(Restaurant.id == conf.restaurant_id).first()
-    if not restaurant or not restaurant.is_open:
-        raise CommerceError(
-            f"Restaurant '{conf.restaurant_id}' is now closed. Order cancelled safely.",
-            code="RESTAURANT_CLOSED",
-            status_code=409,
-        )
+    _require_open(db, user, restaurant, source, "order confirmation")
 
     return current_snapshot, restaurant
 
@@ -735,8 +795,10 @@ def serialize_cart(db: Session, user: User) -> dict:
     )
     pricing = calculate_pricing(subtotal, eta_info["distance_km"])
 
-    if rest and not rest.is_open:
+    if rest and not is_open_now(rest):
         warnings.append(f"Restaurant '{rest.name}' is currently CLOSED and cannot accept orders.")
+    if rest and rest.city.lower() != user.city.lower():
+        warnings.append(f"Restaurant '{rest.name}' is in {rest.city} and cannot deliver to {user.city}.")
     if user.max_budget and pricing["total"] > user.max_budget:
         warnings.append(
             f"Cart total ₹{pricing['total']:.2f} exceeds your saved budget of ₹{user.max_budget:.2f}."
@@ -780,25 +842,7 @@ def add_to_cart(
         raise CommerceError(f"Dish '{dish_id}' not found.", code="NOT_FOUND", status_code=404)
 
     rest = dish.restaurant
-    # Guardrail 1: Closed restaurant hard block
-    if not rest.is_open:
-        _log_audit(
-            db,
-            event_type="closed_restaurant_blocked",
-            severity="blocked",
-            source=source,
-            user_id=user.id,
-            message=f"Blocked add_to_cart for {dish.id} from CLOSED restaurant {rest.id} ({rest.name}).",
-            details={"dish_id": dish.id, "restaurant_id": rest.id},
-        )
-        raise CommerceError(
-            f"Cannot add '{dish.name}' — '{rest.name}' ({rest.id}) is currently closed (open hours: {rest.open_hours}).",
-            code="RESTAURANT_CLOSED",
-            status_code=409,
-            details={"restaurant_id": rest.id, "is_open": False},
-        )
-
-    # Guardrail 2: Deterministic allergen & diet hard block
+    # Safety comes first, so an unsafe dish is always reported as unsafe, even at a closed restaurant.
     safe, violations = check_dish_safety(
         dish.veg_type, dish.jain_friendly, dish.allergens or [], user.diet, user.allergens or []
     )
@@ -826,6 +870,8 @@ def add_to_cart(
             status_code=422,
             details={"violations": violations, "dish_id": dish.id},
         )
+    _require_open(db, user, rest, source, "add_to_cart")
+    _require_same_city(db, user, rest, source, "add_to_cart")
 
     cart = get_or_create_cart(db, user)
     if cart.restaurant_id and cart.restaurant_id != rest.id and cart.items:
@@ -892,6 +938,27 @@ def clear_cart(db: Session, user: User) -> dict:
     return serialize_cart(db, user)
 
 
+def serialize_confirmation(conf: OrderConfirmation) -> dict:
+    summary = {key: value for key, value in conf.cart_snapshot.items() if key != "checkout_snapshot"}
+    return {
+        "confirmation_token": conf.token,
+        "confirmation_id": conf.token,
+        "expires_at": _ensure_utc(conf.expires_at).isoformat(),
+        "delivery_address": conf.delivery_address,
+        "summary": summary,
+        "requires_high_value_confirm": conf.requires_high_value_confirm,
+        "high_value_threshold": settings.high_value_order_threshold,
+        "next_step": (
+            f"HIGH-VALUE ORDER (₹{conf.total:.2f} > ₹{settings.high_value_order_threshold}). "
+            "Ask the user to explicitly confirm BOTH the amount and delivery address, "
+            "then place the order with high_value_confirmed=true."
+            if conf.requires_high_value_confirm
+            else "Show the user the itemized total (including GST + delivery), ETA, and delivery address. "
+                 "Place the order only after the user explicitly says yes."
+        ),
+    }
+
+
 def prepare_order(
     db: Session,
     user: User,
@@ -910,22 +977,8 @@ def prepare_order(
 
     rest_info = cart_data["restaurant"]
     rest = db.query(Restaurant).filter(Restaurant.id == rest_info["id"]).first()
-    if not rest or not rest.is_open:
-        _log_audit(
-            db,
-            event_type="closed_restaurant_blocked",
-            severity="blocked",
-            source=source,
-            user_id=user.id,
-            message=f"Blocked prepare_order for closed restaurant {rest_info['id']}.",
-            details={"restaurant_id": rest_info["id"]},
-        )
-        raise CommerceError(
-            f"Cannot place order — '{rest_info['name']}' is currently closed.",
-            code="RESTAURANT_CLOSED",
-            status_code=409,
-        )
-
+    _require_open(db, user, rest, source, "prepare_order")
+    _require_same_city(db, user, rest, source, "prepare_order")
     _validate_cart_safety(db, user, cart_data["items"], source, "prepare_order")
 
     address = (delivery_address or user.address_label).strip()
@@ -958,10 +1011,6 @@ def prepare_order(
     token = f"cfm_{secrets.token_urlsafe(24)}"
     expires_at = datetime.now(timezone.utc) + timedelta(minutes=settings.confirmation_token_ttl_minutes)
 
-    user_lat, user_lng = user.lat, user.lng
-    if rest.city.lower() != user.city.lower():
-        user_lat, user_lng, _ = get_city_defaults(rest.city)
-
     snapshot = _checkout_snapshot(db, user, cart_data, address)
     conf = OrderConfirmation(
         token=token,
@@ -969,8 +1018,8 @@ def prepare_order(
         restaurant_id=rest.id,
         cart_snapshot={**cart_data, "checkout_snapshot": snapshot},
         delivery_address=address,
-        delivery_lat=user_lat,
-        delivery_lng=user_lng,
+        delivery_lat=user.lat,
+        delivery_lng=user.lng,
         subtotal=cart_data["subtotal"],
         gst=cart_data["gst"],
         delivery_fee=cart_data["delivery_fee"],
@@ -984,23 +1033,7 @@ def prepare_order(
     db.add(conf)
     db.commit()
 
-    return {
-        "confirmation_token": token,
-        "confirmation_id": token,
-        "expires_at": expires_at.isoformat(),
-        "delivery_address": address,
-        "summary": cart_data,
-        "requires_high_value_confirm": requires_high_value,
-        "high_value_threshold": settings.high_value_order_threshold,
-        "next_step": (
-            f"HIGH-VALUE ORDER (₹{total:.2f} > ₹{settings.high_value_order_threshold}). "
-            "Ask the user to explicitly confirm BOTH the amount and delivery address, "
-            "then place the order with high_value_confirmed=true."
-            if requires_high_value
-            else "Show the user the itemized total (including GST + delivery), ETA, and delivery address. "
-                 "Place the order only after the user explicitly says yes."
-        ),
-    }
+    return serialize_confirmation(conf)
 
 
 def approve_order(
@@ -1331,28 +1364,6 @@ def get_order(db: Session, user: User, order_id: str) -> dict:
     order = db.query(Order).filter(Order.id == order_id.strip(), Order.user_id == user.id).first()
     if not order:
         raise CommerceError(f"Order '{order_id}' not found.", code="NOT_FOUND", status_code=404)
-    return serialize_order(order, db)
-
-
-def advance_order_status(db: Session, user: User, order_id: str) -> dict:
-    """Manual step forward for live demos."""
-    order = db.query(Order).filter(Order.id == order_id.strip(), Order.user_id == user.id).first()
-    if not order:
-        raise CommerceError(f"Order '{order_id}' not found.", code="NOT_FOUND", status_code=404)
-    _auto_advance_order_if_due(order, db)
-    if order.status in {"DELIVERED", "CANCELLED"}:
-        return serialize_order(order, db)
-    idx = ORDER_LIFECYCLE.index(order.status)
-    next_status = ORDER_LIFECYCLE[idx + 1]
-    notes = {
-        "ACCEPTED": "Restaurant accepted your order (manual advance).",
-        "PREPARING": "Kitchen has started preparing your food (manual advance).",
-        "OUT_FOR_DELIVERY": "Delivery partner picked up your order (manual advance).",
-        "DELIVERED": "Order delivered. Enjoy your meal!",
-    }
-    _transition_order(order, next_status, notes[next_status])
-    db.commit()
-    db.refresh(order)
     return serialize_order(order, db)
 
 

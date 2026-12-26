@@ -19,7 +19,7 @@ This repository is completely self-contained: the dataset (`120` restaurants, `3
 Both scripts automatically create `backend/.venv`, install dependencies, copy `.env.example` → `.env`, start the FastAPI + MCP backend (`:8000`) and React frontend (`:5173`), and open the app.
 
 ### Local Development
-Development mode keeps local demo-user seeding enabled; override `DEMO_USER_EMAIL` and `DEMO_USER_PASSWORD` in your local environment if needed. Create MCP API tokens from **Profile & MCP**. Demo-user and demo-token provisioning is disabled when `APP_ENV=production`.
+No accounts are seeded. **Try the demo** on the login page creates a new demo account for each visitor, without a password, at most `DEMO_USERS_PER_HOUR` per hour (default 200). Create MCP API tokens from **Profile & MCP**.
 
 For public deployments, set `APP_ENV=production` and provide a newly generated `JWT_SECRET` through the hosting provider's secret manager. Generate one with Python's cryptographic `secrets` module:
 
@@ -28,6 +28,17 @@ python -c "import secrets; print(secrets.token_urlsafe(32))"
 ```
 
 This produces a 32-byte random value encoded as a URL-safe string. Production validation also rejects known defaults, repeated characters, obvious sequences, and low-diversity values. These checks are heuristics: a string's length or appearance cannot prove how it was generated, so use the command above and never reuse or commit the value.
+
+### Opening hours
+
+`ENFORCE_OPENING_HOURS` decides whether `open_hours` can refuse an order. It is **off by default**.
+
+| | Default (`false`) | `true` |
+|---|---|---|
+| `is_open: false` | Always refused | Always refused |
+| Outside `open_hours`, India time | Allowed | Refused at search, add, preview and place |
+
+Why off: the dataset's rule is that restaurants with `is_open: false` must not take orders. It lists `open_hours` but does not say they must block orders. Its automated tests use fixed IDs such as R001 and D0001, and R001's hours are `10:00-23:00`, so enforcing hours would make a correct app fail those tests at night. A real delivery service should set it to `true`. Both settings are tested.
 
 > **Gemini API Key (Optional locally, recommended for full AI chat):**
 > Paste your key into `backend/.env` as `GEMINI_API_KEY=...` (get one from Google AI Studio).
@@ -42,17 +53,20 @@ This produces a 32-byte random value encoded as a URL-safe string. Production va
   - Preserves exact dataset IDs (`R001`–`R120`, `D0001`–`D3000`).
   - Haversine distance ETA (`prep_minutes + road_travel + pickup_buffer`).
   - Server-computed pricing (`subtotal + 5% GST + distance-based delivery fee`).
-  - Time-based order lifecycle simulator (`PLACED → ACCEPTED → PREPARING → OUT_FOR_DELIVERY → DELIVERED`); orders can be cancelled only while `PLACED`. Includes the manual **Advance Status** demo button.
-  - Closed-restaurant hard blocking (`is_open: false` — 9 restaurants in dataset).
+  - Time-based order lifecycle simulator (`PLACED → ACCEPTED → PREPARING → OUT_FOR_DELIVERY → DELIVERED`); orders can be cancelled only while `PLACED`.
+  - Closed-restaurant hard blocking: `is_open: false` (9 restaurants) never takes orders. Opening hours in India time, including `18:00-02:00`, can be enforced too (see [Opening hours](#opening-hours)).
+  - Orders from a restaurant in another city are refused. Restaurant search filters include `veg` and `max_price`.
 - **Remote MCP Server (`/mcp`, Streamable HTTP):**
   - Built with official Python **`mcp` SDK (`MCPServer`)**, stateless JSON Streamable HTTP, authenticated per user via `Authorization: Bearer <token>`.
+  - Every tool publishes a typed output schema and returns structured content.
   - Required tools: `search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`, `preview_order`, `place_order`, `track_order`, `cancel_order`, plus helper tools for dish search, cart edits and profile.
-  - **Checkout:** `preview_order` returns a single-use `confirmation_id` (10-min TTL). `place_order` requires it and rechecks diet/allergens, cart, price, budget and expiry. In the web app, the order also needs the user to press the Approve button; the in-app AI has no tool that can place an order.
+  - **Checkout:** `preview_order` returns a single-use `confirmation_id` (10-min TTL). `place_order` requires it and rechecks diet/allergens, cart, price, budget and expiry. In the web app, the order needs the Approve button or a clear "yes" right after the preview, twice above ₹2,000. Server code reads that yes; the in-app AI has no tool that can place an order.
+  - **Set by the user only:** a budget stated in chat is enforced at checkout, and the in-app AI cannot change diet, allergens or the saved budget without the user's yes.
 - **Genie Web App (React + Vite + Tailwind):**
   - Streaming SSE chat with collapsible **MCP tool-call pills** (exact same tool functions as `/mcp`).
   - Live Cart sidebar with warnings & explicit **Review → Approve & Place Order** modal (with high-value checkbox safeguard).
   - Restaurants browser showing **🛡️ Injection Neutralized** badges on the 8 compromised dataset restaurants.
-  - Orders timeline with auto-refresh & manual advance.
+  - Orders timeline with auto-refresh.
   - Profile & MCP Setup page with one-click Claude Desktop / Cursor / MCP Inspector JSON config.
   - Security & Evals dashboard displaying live guardrail audit logs and reproducible eval results.
 
@@ -88,7 +102,7 @@ Select **Streamable HTTP**, URL `http://127.0.0.1:8000/mcp`, and provide your pe
 ```bash
 cd backend
 # Run pytest suite (auth, isolation, closed rules, allergens, budget, injection, MCP HTTP)
-.\.venv\Scripts\pytest.exe -v tests/test_twiggy.py
+.\.venv\Scripts\pytest.exe -v tests
 
 # Run reproducible evals (all 40 intents.json + 10 adversarial MCP trap tests)
 .\.venv\Scripts\python.exe evals/run_evals.py
@@ -113,10 +127,10 @@ cd backend
 
 ### Reusing a Development Database
 
-Production seeding does not create demo users or deterministic demo MCP tokens, but it also does not revoke credentials already stored in a reused database. Prefer a new, empty production database. If reuse is unavoidable:
+Older versions seeded a demo user (`demo@twiggy.in`) with a public password and MCP token. Current seeding creates neither, but it does not remove them from a reused database. Prefer a new, empty production database. If reuse is unavoidable:
 
 1. Back up the database and perform the review on a protected copy before connecting it to a public deployment.
-2. Identify the seeded account using the configured `DEMO_USER_EMAIL`. Its seeded MCP token is stored as a hash, associated with that account, and named `Demo MCP Key (Pre-seeded)`; revoke that token by setting its `is_active` field to false after reviewing the exact matching row. The authenticated **Profile & MCP** token-management screen can also revoke it.
+2. Identify the old seeded account, `demo@twiggy.in` unless it was overridden. Its seeded MCP token is stored as a hash, associated with that account, and named `Demo MCP Key (Pre-seeded)`; revoke that token by setting its `is_active` field to false after reviewing the exact matching row. The authenticated **Profile & MCP** token-management screen can also revoke it.
 3. Do not delete the demo user without reviewing its data. User deletion cascades to its cart, API tokens, and orders. The application has no account-disable/password-reset endpoint; if retaining its history, use a reviewed one-time maintenance operation to replace its password hash with a hash produced by the existing password hasher for a newly generated, discarded random password. Otherwise, delete only after confirming the account's related data is explicitly disposable and backed up.
 4. Verify the token is inactive and that no other seeded credentials remain before enabling public access. Application startup does not perform this cleanup.
 

@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { CheckCircle2, Clock, FastForward, Package, RefreshCw, XCircle } from 'lucide-react'
+import { CheckCircle2, Clock, Package, RefreshCw, XCircle } from 'lucide-react'
 import { api } from '../api'
 import type { Order } from '../types'
 
@@ -27,11 +27,6 @@ export function OrdersView() {
     const id = setInterval(load, 5000) // live auto-advance polling
     return () => clearInterval(id)
   }, [])
-
-  const handleAdvance = async (id: string) => {
-    await api.advanceOrder(id)
-    load()
-  }
 
   const handleCancel = async (id: string) => {
     try {
@@ -136,15 +131,6 @@ export function OrdersView() {
                         className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-red-50 px-2.5 py-1 text-xs font-semibold text-red-700 hover:bg-red-100"
                       >
                         <XCircle className="h-3.5 w-3.5" /> Cancel
-                      </button>
-                    )}
-                    {o.status !== 'DELIVERED' && o.status !== 'CANCELLED' && (
-                      <button
-                        type="button"
-                        onClick={() => handleAdvance(o.id)}
-                        className="inline-flex items-center gap-1 rounded-lg border border-orange-200 bg-orange-50 px-2.5 py-1 text-xs font-semibold text-orange-700 hover:bg-orange-100"
-                      >
-                        <FastForward className="h-3.5 w-3.5" /> Advance Status
                       </button>
                     )}
                   </div>

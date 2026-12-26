@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 from app.agent.genie import run_genie_turn_stream
 from app.auth.security import get_current_user
 from app.config import settings
-from app.db.models import ChatMessage, User
+from app.db.models import ChatMessage, ChatState, User
 from app.db.session import SessionLocal, get_db
 
 router = APIRouter(prefix="/api/v1/chat", tags=["chat"])
@@ -66,6 +66,7 @@ def clear_chat_history(
     db: Session = Depends(get_db),
 ):
     db.query(ChatMessage).filter(ChatMessage.user_id == user.id, ChatMessage.session_id == session_id).delete()
+    db.query(ChatState).filter(ChatState.user_id == user.id, ChatState.session_id == session_id).delete()
     db.commit()
     return {"cleared": True}
 

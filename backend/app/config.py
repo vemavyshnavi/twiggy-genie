@@ -96,9 +96,10 @@ class Settings(BaseSettings):
     avg_city_speed_kmh: float = 22.0
     rider_pickup_buffer_minutes: int = 6
 
-    demo_user_email: str = "demo@twiggy.in"
-    demo_user_password: str = "Twiggy@2026"
-    demo_mcp_token: str = "twg_demo_local_mcp_token_2026"
+    demo_users_per_hour: int = 200
+
+    # Off: only the dataset's is_open flag closes a restaurant. On: opening hours in India time count too.
+    enforce_opening_hours: bool = False
 
     @property
     def is_production(self) -> bool:

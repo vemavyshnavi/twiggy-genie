@@ -158,6 +158,7 @@ export function App() {
             user={user}
             cart={cart}
             onCartChange={setCart}
+            onUserUpdate={setUser}
             onOrderPlaced={() => setTab('orders')}
           />
         )}
