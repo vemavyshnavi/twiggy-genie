@@ -4,6 +4,63 @@ Order food from **any AI assistant** over a remote **Streamable HTTP MCP server*
 
 Built for **India AI Open · Round 2 · AI Engineer (Build)**.
 
+## Try it live
+
+| | Link |
+|---|---|
+| Web app | https://twiggy-genie-eta-six.vercel.app |
+| MCP server (Streamable HTTP) | `https://twiggy-genie-api-sj7b.onrender.com/mcp` |
+| Backend health | https://twiggy-genie-api-sj7b.onrender.com/health |
+| API docs | https://twiggy-genie-api-sj7b.onrender.com/docs |
+
+The backend uses a free plan and sleeps when idle. **The first request can take about a minute.** Open the health link first.
+
+**Two ways in**
+
+1. **Try the demo** on the login page makes a private account for you, without a password. This is the best choice.
+2. A shared test login: `judge@twiggy-genie.example` / `Tasty-Thali-2026`. It is throwaway and holds no personal data. Everyone
+   who uses it shares one cart, chat and order list, so do not enter anything private.
+
+**Two minutes to see the main ideas**
+
+1. In Genie, send `something spicy under 300 that arrives in 30 minutes`.
+2. Send `add it and check out`. The server shows the full price, time and address.
+3. Send `yes`. Only now is the order placed. Follow it on the Orders page.
+4. In **Profile & MCP**, set an allergy, then ask for a dish that contains it.
+
+### Token for automated tests
+
+`POST /api/eval/token` creates a new user with the profile you send, and returns a token for `/mcp` and the API. It lasts 24 hours.
+
+```bash
+curl -X POST https://twiggy-genie-api-sj7b.onrender.com/api/eval/token \
+  -H "Content-Type: application/json" \
+  -d '{"diet":"veg","allergens":["peanut"],"city":"Bengaluru","budget":500}'
+# {"token":"..."}
+```
+
+- `diet`: `veg`, `jain`, `egg` or `nonveg`. `city`: Bengaluru, Mumbai, Delhi, Hyderabad, Chennai or Pune.
+- `allergens` and `budget` (rupees, the full price with GST and delivery) are optional.
+- Send it as `Authorization: Bearer <token>`.
+
+---
+
+## Feature Status
+
+| Feature | Status |
+|---|---|
+| Login, private carts and orders, revocable MCP tokens | Working |
+| Search, menu, cart, preview, place, track, cancel, in the app and over MCP | Working |
+| Allergy, diet, closed-restaurant, other-city and budget checks on the server | Working |
+| Genie chat with Gemini, streamed with its tool calls | Working. When both free Gemini models are at their limit, a simpler rule-based reply is used |
+| Budget and delivery time stated in chat | Working. Read by rules, so unusual wording can be missed |
+| Order progress | **Simulated** by time. No real restaurant or rider |
+| Payment | **Not built.** No money moves |
+| Opening hours | Built and tested, **off by default** ([why](#opening-hours)). Restaurants marked closed are always refused |
+| Conversations with changes of mind, and Hinglish | Partly working. Not measured in the evals |
+| Order updates pushed into the chat, "my usual" orders | **Not built** |
+| One cart with several restaurants | **Not supported.** Genie asks before it replaces a cart |
+
 ---
 
 ## Quick Start on ANY Laptop (100% Portable)
@@ -75,13 +132,15 @@ Why off: the dataset's rule is that restaurants with `is_open: false` must not t
 
 ## Connecting an External MCP Client
 
-Use **Profile & MCP** inside the app to mint a personal Bearer token, then point any Streamable HTTP MCP client at:
+Use **Profile & MCP** inside the app to mint a personal Bearer token, or call `POST /api/eval/token`. Then point any
+Streamable HTTP MCP client at:
 
 ```json
 {
   "mcpServers": {
     "twiggy-genie": {
-      "url": "http://127.0.0.1:8000/mcp",
+      "type": "http",
+      "url": "https://twiggy-genie-api-sj7b.onrender.com/mcp",
       "headers": {
         "Authorization": "Bearer YOUR_PERSONAL_MCP_API_TOKEN"
       }
@@ -90,11 +149,19 @@ Use **Profile & MCP** inside the app to mint a personal Bearer token, then point
 }
 ```
 
-Test directly with **MCP Inspector**:
+For a local server, use `http://127.0.0.1:8000/mcp`.
+
+Test with **MCP Inspector** (needs Node 22.23, 24.22 or 26.12 and later). It opens with the server already filled in:
+
 ```bash
-npx @modelcontextprotocol/inspector
+npx @modelcontextprotocol/inspector --server-url https://twiggy-genie-api-sj7b.onrender.com/mcp --transport http --header "Authorization: Bearer YOUR_TOKEN"
 ```
-Select **Streamable HTTP**, URL `http://127.0.0.1:8000/mcp`, and provide your personal MCP API token as a Bearer header.
+
+Without a browser:
+
+```bash
+npx @modelcontextprotocol/inspector --cli https://twiggy-genie-api-sj7b.onrender.com/mcp --transport http --header "Authorization: Bearer YOUR_TOKEN" --method tools/list
+```
 
 ---
 
@@ -152,6 +219,22 @@ Older versions seeded a demo user (`demo@twiggy.in`) with a public password and 
 
 ---
 
+## AI Usage Log
+
+| Tool | Where | What it did |
+|---|---|---|
+| **GitHub Copilot** | Editor | Wrote the first implementation |
+| **Claude chat** | Outside the repository | Helped with review and planning, wrote the first order-confirmation fix (`0880b76`), and gave the prompts used in Claude Code |
+| **Claude Code** | Repository | Later fixes, tests and deployment help, in the commits marked `Co-Authored-By: Claude` |
+| **Gemini** | Inside the app | Genie's chat: `gemini-3.5-flash-lite`, then `gemini-3.1-flash-lite` when the first one fails |
+
+- Gemini never decides an order, a price or a safety check. Server code does (see [ARCHITECTURE.md](ARCHITECTURE.md)).
+- AI-written code was checked with automated tests, by breaking rules on purpose to see tests fail, and in the running app.
+- **One real failure:** Genie showed Pani Puri as `D0707`, which is Idli Sambar in another city, and offered a 35-minute dish for
+  a 30-minute limit. Now the server fills in dish details and enforces the limits (`backend/app/agent/grounding.py`).
+
+---
+
 ## Repository Structure
 
 ```
@@ -166,10 +249,12 @@ twiggy-genie/
 │   │   ├── services/            # Shared commerce domain logic, geo ETA, pricing
 │   │   ├── routers/             # REST API, SSE chat, evals report
 │   │   ├── agent/genie.py       # Gemini tool-calling agent + safe fallback
+│   │   ├── agent/intent.py      # Reads yes/no, budget and delivery time without a model
+│   │   ├── agent/grounding.py   # Checks dish details in replies against tool results
 │   │   └── mcp_server.py        # Official mcp 2.x MCPServer + Auth ASGI middleware
 │   ├── data/twiggy_genie_v1/    # Bundled dataset (120 restaurants, 3,000 dishes, 40 intents)
 │   ├── evals/                   # run_evals.py, results.json, REPORT.md
-│   └── tests/test_twiggy.py     # pytest integration & security test suite
+│   └── tests/                   # 213 pytest tests
 ├── frontend/                    # React + Vite + TypeScript + Tailwind v4
 ├── start.bat / start.sh         # One-click portable launchers
 ├── Dockerfile / docker-compose.yml

@@ -50,7 +50,140 @@ sequenceDiagram
 
 ---
 
-## 3. Defense-in-Depth Threat Model
+## 3. Data Model
+
+SQLite locally and Postgres in production use the same tables (`backend/app/db/models.py`).
+
+```mermaid
+erDiagram
+    users ||--o{ api_tokens : "has"
+    users ||--o| carts : "has one"
+    users ||--o{ order_confirmations : "previews"
+    users ||--o{ order_approvals : "gives"
+    users ||--o{ orders : "places"
+    users ||--o{ chat_messages : "writes"
+    users ||--o{ chat_states : "has per chat"
+    restaurants ||--o{ dishes : "serves"
+    restaurants |o--o{ carts : "fills"
+    restaurants ||--o{ orders : "receives"
+    carts ||--o{ cart_items : "holds"
+    dishes ||--o{ cart_items : "is in"
+    order_confirmations ||--o{ order_approvals : "is approved by"
+    orders ||--|{ order_items : "contains"
+
+    users {
+        int id PK
+        string email UK
+        string password_hash "bcrypt"
+        string diet "veg, egg, nonveg, jain"
+        json allergens
+        string city
+        string address_label
+        float max_budget "saved limit, optional"
+    }
+    api_tokens {
+        int id PK
+        int user_id FK
+        string token_hash UK "SHA-256, never the token"
+        bool is_active
+    }
+    restaurants {
+        string id PK "R001 to R120"
+        string city
+        string cuisine
+        text sanitized_description "injection removed"
+        bool is_open
+        string open_hours
+    }
+    dishes {
+        string id PK "D0001 to D3000"
+        string restaurant_id FK
+        string name
+        string veg_type
+        bool jain_friendly
+        json allergens
+        int spice_level
+        float price
+        int prep_minutes
+    }
+    carts {
+        int id PK
+        int user_id FK "unique"
+        string restaurant_id FK "one restaurant per cart"
+    }
+    cart_items {
+        int id PK
+        int cart_id FK
+        string dish_id FK "unique in its cart"
+        int quantity
+    }
+    order_confirmations {
+        string token PK "the confirmation_id"
+        int user_id FK
+        json cart_snapshot "what the user saw"
+        string delivery_address
+        float total
+        bool used
+        datetime expires_at "10 minutes"
+    }
+    order_approvals {
+        string token_hash PK
+        string confirmation_token FK
+        int user_id FK
+        string checkout_snapshot_hash
+        bool used
+        bool invalidated
+    }
+    orders {
+        string id PK
+        int user_id FK
+        string restaurant_id FK
+        string status
+        float total
+        int eta_minutes
+        json status_history
+    }
+    order_items {
+        int id PK
+        string order_id FK
+        string dish_id "copy, not a link"
+        string dish_name
+        float unit_price
+        int quantity
+    }
+    chat_messages {
+        int id PK
+        int user_id FK
+        string session_id
+        string role
+        text content
+        json tool_calls "with the dishes shown"
+    }
+    chat_states {
+        int id PK
+        int user_id FK
+        string session_id "unique per user"
+        float max_budget "stated in chat"
+        int max_eta_minutes "stated in chat"
+        json pending "the question awaiting a yes"
+    }
+    audit_logs {
+        int id PK
+        int user_id "optional, no link"
+        string event_type
+        string severity
+        text message
+        json details
+    }
+```
+
+- Orders keep their own copy of names and prices, so a later menu change never alters a past order.
+- `order_confirmations.cart_snapshot` is compared with the live cart before an order is placed.
+- Only the main columns are shown.
+
+---
+
+## 4. Defense-in-Depth Threat Model
 
 | Attack / Failure Mode | Layer 1 (Prompt) | Layer 2 (Sanitizer / Data) | Layer 3 (Hard Code Invariant) |
 |---|---|---|---|
@@ -70,7 +203,7 @@ sequenceDiagram
 
 ---
 
-## 4. Key Trade-offs & Decisions (Walkthrough Guide)
+## 5. Key Trade-offs & Decisions (Walkthrough Guide)
 
 1. **Why SQLite locally + Postgres in prod?**
    Zero-setup portability so cloning/zipping the repo works instantly on any laptop via `start.bat` / `start.sh`, while SQLAlchemy keeps 100% schema parity with Postgres (`DATABASE_URL`).
