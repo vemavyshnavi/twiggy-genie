@@ -54,6 +54,7 @@ curl -X POST https://twiggy-genie-api-sj7b.onrender.com/api/eval/token \
 | Allergy, diet, closed-restaurant, other-city and budget checks on the server | Working |
 | Genie chat with Gemini, streamed with its tool calls | Working. When both free Gemini models are at their limit, a simpler rule-based reply is used |
 | Budget and delivery time stated in chat | Working. Read by rules, so unusual wording can be missed |
+| Voice in the chat (bonus) | Working where the browser supports it. The mic fills the chat box and you press send; the speaker button reads replies aloud. Otherwise the page says so and typing works. Chrome may send the audio to Google to turn it into text |
 | Order progress | **Simulated** by time. No real restaurant or rider |
 | Payment | **Not built.** No money moves |
 | Opening hours | Built and tested, **off by default** ([why](#opening-hours)). Restaurants marked closed are always refused |
@@ -225,9 +226,10 @@ Older versions seeded a demo user (`demo@twiggy.in`) with a public password and 
 |---|---|---|
 | **GitHub Copilot** | Editor | Wrote the first implementation |
 | **Claude chat** | Outside the repository | Helped with review and planning, wrote the first order-confirmation fix (`0880b76`), and gave the prompts used in Claude Code |
-| **Claude Code** | Repository | Later fixes, tests and deployment help, in the commits marked `Co-Authored-By: Claude` |
+| **Claude Code** | Repository | Later fixes, tests, deployment help and the voice feature, in the commits marked `Co-Authored-By: Claude` |
 | **Gemini** | Inside the app | Genie's chat: `gemini-3.5-flash-lite`, then `gemini-3.1-flash-lite` when the first one fails |
 
+- Voice uses the browser's own speech features (`frontend/src/voice.ts`), with no paid service and no change to the backend.
 - Gemini never decides an order, a price or a safety check. Server code does (see [ARCHITECTURE.md](ARCHITECTURE.md)).
 - AI-written code was checked with automated tests, by breaking rules on purpose to see tests fail, and in the running app.
 - **One real failure:** Genie showed Pani Puri as `D0707`, which is Idli Sambar in another city, and offered a 35-minute dish for

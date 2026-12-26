@@ -6,6 +6,7 @@ import {
   ChevronRight,
   Clock,
   MapPin,
+  Mic,
   Minus,
   Plus,
   Send,
@@ -13,11 +14,14 @@ import {
   ShoppingBag,
   Sparkles,
   Trash2,
+  Volume2,
+  VolumeX,
   Wrench,
   X,
 } from 'lucide-react'
 import { api } from '../api'
 import type { Cart, ChatMessage, Order, OrderConfirmation, ToolTrace, User } from '../types'
+import { canListen, canSpeak, speak, stopSpeaking, useMic } from '../voice'
 import { SafeMarkdown } from './SafeMarkdown'
 
 const QUICK_PROMPTS = [
@@ -110,9 +114,35 @@ export function GenieChatView({
     setTimeout(() => setToast(null), 4500)
   }
 
+  const typedBeforeMic = useRef('')
+  const mic = useMic(
+    (heard) => setInput(`${typedBeforeMic.current} ${heard}`.trim()),
+    (problem) => showToast('err', problem)
+  )
+  const [readAloud, setReadAloud] = useState(false)
+  const readAloudNow = useRef(false) // the toggle may change while a reply is on its way
+
+  useEffect(() => stopSpeaking, [])
+
+  const handleMic = () => {
+    stopSpeaking() // so the mic does not hear Genie
+    typedBeforeMic.current = input
+    mic.toggle()
+  }
+
+  const handleReadAloud = () => {
+    const on = !readAloud
+    setReadAloud(on)
+    readAloudNow.current = on
+    if (on) speak('I will read my replies aloud.') // some browsers allow later speech only after a click like this
+    else stopSpeaking()
+  }
+
   const sendMessage = async (textOverride?: string) => {
     const text = (textOverride ?? input).trim()
     if (!text || sending) return
+    mic.cancel()
+    stopSpeaking()
     setInput('')
     setSending(true)
     setLiveTools([])
@@ -146,6 +176,7 @@ export function GenieChatView({
             return copy
           })
         } else if (ev.type === 'message') {
+          if (readAloudNow.current) speak(String(ev.content))
           setMessages((prev) => [
             ...prev,
             {
@@ -347,6 +378,21 @@ export function GenieChatView({
             >
               {chatMode.mode === 'gemini' ? `Gemini · ${chatMode.model}` : 'Basic mode'}
             </span>
+            <button
+              type="button"
+              onClick={handleReadAloud}
+              disabled={!canSpeak}
+              aria-pressed={readAloud}
+              aria-label="Read replies aloud"
+              title={canSpeak ? 'Read replies aloud' : 'This browser cannot read replies aloud'}
+              className={`flex h-8 w-8 items-center justify-center rounded-lg border transition disabled:opacity-40 ${
+                readAloud
+                  ? 'border-orange-300 bg-orange-50 text-orange-600'
+                  : 'border-slate-200 text-slate-500 hover:bg-slate-50'
+              }`}
+            >
+              {readAloud ? <Volume2 className="h-4 w-4" /> : <VolumeX className="h-4 w-4" />}
+            </button>
             {messages.length > 0 && (
               <button
                 type="button"
@@ -436,16 +482,41 @@ export function GenieChatView({
               value={input}
               onChange={(e) => setInput(e.target.value)}
               placeholder={`Ask Genie in ${user.city}... (e.g. "spicy veg under 300 in 30 mins")`}
-              className="flex-1 bg-transparent text-sm outline-none"
+              className="min-w-0 flex-1 bg-transparent text-sm outline-none"
             />
             <button
+              type="button"
+              onClick={handleMic}
+              disabled={!canListen || sending}
+              aria-pressed={mic.listening}
+              aria-label={mic.listening ? 'Stop listening' : 'Speak your message'}
+              title={canListen ? 'Speak, check the text, then press send' : 'This browser does not support voice input'}
+              className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl transition disabled:opacity-40 ${
+                mic.listening ? 'animate-pulse bg-red-500 text-white' : 'text-slate-500 hover:bg-slate-200'
+              }`}
+            >
+              <Mic className="h-4 w-4" />
+            </button>
+            <button
               type="submit"
+              aria-label="Send"
               disabled={sending || !input.trim()}
               className="flex h-9 w-9 items-center justify-center rounded-xl bg-orange-500 text-white transition hover:bg-orange-600 disabled:opacity-40"
             >
               <Send className="h-4 w-4" />
             </button>
           </div>
+          {(!canListen || !canSpeak || mic.listening) && (
+            <p role="status" className="mt-1.5 px-2 text-xs text-slate-500">
+              {mic.listening
+                ? 'Listening… Check the text, then press send.'
+                : !canListen && !canSpeak
+                  ? 'This browser does not support voice. Typing works as usual.'
+                  : !canListen
+                    ? 'This browser does not support voice input. Typing works as usual.'
+                    : 'This browser cannot read replies aloud. Typing works as usual.'}
+            </p>
+          )}
         </form>
       </div>
 
