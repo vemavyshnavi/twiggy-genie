@@ -127,7 +127,8 @@ The five failures:
 | 15 and 29. chicken biryani for two | Delhi, Pune | Genie said it is not available and offered other dishes. The judge does not recognise that wording. We did not change the judge after seeing the score. |
 
 The first run scored 32/40. It showed that dishes over budget could be offered from a restaurant's menu, which was then
-fixed. The 35/40 run is from just before one later change: Genie now asks before it replaces a cart. Scores vary between runs.
+fixed. The 35/40 run is from before later changes: Genie asks before it replaces a cart, repeats no search, keeps stated
+limits after an order, and has a second free model. It has not been rerun since. Scores vary between runs.
 Not covered: conversations with changes of mind, Hinglish, and the deployed app.
 
 **Full report:** [backend/evals/REPORT.md](backend/evals/REPORT.md) and [backend/evals/results.json](backend/evals/results.json)
@@ -137,7 +138,7 @@ Not covered: conversations with changes of mind, Hinglish, and the deployed app.
 ## Live Deployment Guide (Free Tiers)
 
 1. **Database:** Create a free Postgres project on **Neon** or **Supabase**, copy `DATABASE_URL`.
-2. **Backend + MCP:** Deploy root repo on **Render** / **Railway** / **Fly.io** using the included `Dockerfile`. Set `APP_ENV=production`, a newly generated `JWT_SECRET` (see the command above), `DATABASE_URL`, `GEMINI_API_KEY`, `GEMINI_MODEL=gemini-3.5-flash-lite` (the model the evals used), and `CORS_ORIGINS=<your-frontend-url>` in the host's environment/secret manager.
+2. **Backend + MCP:** Deploy root repo on **Render** / **Railway** / **Fly.io** using the included `Dockerfile`. Set `APP_ENV=production`, a newly generated `JWT_SECRET` (see the command above), `DATABASE_URL`, `GEMINI_API_KEY`, `GEMINI_MODEL=gemini-3.5-flash-lite` (the model the evals used), optionally `GEMINI_FALLBACK_MODEL` (default `gemini-3.1-flash-lite`, asked when the first model is at its rate limit), and `CORS_ORIGINS=<your-frontend-url>` in the host's environment/secret manager.
 3. **Frontend:** Deploy `frontend/` on **Vercel** (`npm run build`, output `dist`) with `VITE_API_BASE_URL=<your-backend-url>`.
 
 ### Reusing a Development Database

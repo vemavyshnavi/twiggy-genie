@@ -101,7 +101,7 @@ def test_gemini_timeout_uses_the_fallback_when_nothing_changed(silent_gemini, ba
     events = _chat(base_url, _new_user_headers(base_url), "hello")
 
     message = next(e for e in events if e["type"] == "message")
-    assert "Gemini API unavailable: TimeoutError" in message["content"]
+    assert message["mode"] == "fallback" and genie.BUSY_NOTICE in message["content"]
     assert "Preferred cuisine" in message["content"]
 
 
@@ -135,8 +135,8 @@ def test_gemini_failure_after_a_cart_change_does_not_touch_the_cart_again(base_u
     assert [e["tool"] for e in events if e["type"] == "tool_call"] == ["clear_cart", "add_to_cart"]
     cart = httpx.get(f"{base_url}/api/v1/cart", headers=headers, timeout=5).json()
     assert [(i["dish_id"], i["quantity"]) for i in cart["items"]] == [("D0001", 1)]
-    message = next(e for e in events if e["type"] == "message")["content"]
-    assert "Gemini API unavailable: RuntimeError" in message
-    assert "already done: `clear_cart`, `add_to_cart`" in message
+    message = next(e for e in events if e["type"] == "message")
+    assert message["mode"] == "fallback"
+    assert "already done: cleared your cart, added to your cart" in message["content"]
     history = httpx.get(f"{base_url}/api/v1/chat/history", headers=headers, timeout=5).json()["messages"]
     assert [t["tool"] for t in history[-1]["tool_calls"]] == ["clear_cart", "add_to_cart"]

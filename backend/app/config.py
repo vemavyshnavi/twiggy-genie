@@ -83,6 +83,8 @@ class Settings(BaseSettings):
 
     gemini_api_key: str = ""
     gemini_model: str = "gemini-3.8-flash"
+    # Asked when gemini_model fails, for example at its rate limit. Google counts limits per model. Empty: none.
+    gemini_fallback_model: str = "gemini-3.1-flash-lite"
 
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
 

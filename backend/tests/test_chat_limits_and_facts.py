@@ -2,11 +2,15 @@
 
 import re
 import sqlite3
+from types import SimpleNamespace
 
 import pytest
+from google.genai.errors import ClientError
 from sqlalchemy import create_engine, inspect
 
+from app.agent import genie
 from app.agent.intent import read_budget, read_time_limit
+from app.config import settings
 from app.db import seed
 from app.db.models import Dish
 from app.db.session import SessionLocal
@@ -47,7 +51,8 @@ def last_args(chat) -> list[dict]:
         ("30 minute tak kuch bhi", 30), ("in 30 minutes, no, in 45 minutes", 45), ("40 minutes", 40),
         ("35 minutes is fine", 35), ("relax the delivery time to 40 minutes", 40), ("no time limit", 0),
         ("relax the delivery time", 0), ("something under 300", None), ("dosa in 2 plates", None),
-        ("I ordered 30 minutes ago", None), ("yes 2nd one", None),
+        ("I ordered 30 minutes ago", None), ("yes 2nd one", None), ("under 300, 30 minutes", 30),
+        ("₹300 and 30 min", 30), ("no limits", 0), ("yes snacks", None),
     ],
 )  # fmt: skip
 def test_reading_a_time_limit(message, expected):
@@ -55,8 +60,9 @@ def test_reading_a_time_limit(message, expected):
 
 
 def test_one_message_can_hold_both_limits():
-    message = "something spicy under 300 that arrives in 30 minutes"
-    assert (read_budget(message), read_time_limit(message)) == (300, 30)
+    for message in ("something spicy under 300 that arrives in 30 minutes", "under 300, 30 minutes", "₹300, 30 min"):
+        assert (read_budget(message), read_time_limit(message)) == (300, 30)
+    assert (read_budget("remove my limits"), read_time_limit("remove my limits")) == (0, 0)
 
 
 def test_time_limit_is_remembered_in_search_and_the_model_cannot_loosen_it(chat):
@@ -68,8 +74,9 @@ def test_time_limit_is_remembered_in_search_and_the_model_cannot_loosen_it(chat)
 
 def test_endless_searching_still_ends_with_the_dishes_found(chat):
     """In the live retest the model repeated its search until the step limit and the user saw no dishes."""
-    reply = chat.say("something spicy in 40 minutes", *[SEARCH] * 8)["message"]["content"]
-    assert reply.startswith("Here is what I found:")
+    different = [("search_dishes", {"min_spice": 3, "max_price": 400 + n}) for n in range(genie.MAX_GEMINI_STEPS)]
+    reply = chat.say("something spicy in 40 minutes", *different)["message"]["content"]
+    assert reply.startswith("Here is what I found within 40 minutes:")
     assert_every_dish_is_real(reply)
 
 
@@ -103,9 +110,136 @@ def test_time_limit_blocks_checkout_until_the_user_relaxes_it(chat):
 
     chat.say(f"{slow['eta_minutes']} minutes is fine", CHECK_OUT, "Done")
     assert "order_placed" in chat.say("yes")
-    # The limit was for that order only.
-    chat.say("find food", ("search_dishes", {}), "Here")
-    assert "max_eta_minutes" not in last_args(chat)[0]
+
+
+LIMITS = "under 300, 30 minutes"
+
+
+def assert_within_300_and_30(reply: str) -> None:
+    listed = re.findall(r"about ₹(\d+) with GST and delivery.*?(\d+) min|total ~₹(\d+)\).*?ETA (\d+) min", reply)
+    assert listed, reply
+    for row in listed:
+        total, minutes = (int(n) for n in row if n)
+        assert total <= 300 and minutes <= 30
+
+
+def test_limits_stay_after_an_order_until_the_user_removes_them(chat):
+    """On the live site, an order cleared both limits. The next request then got 39-minute dishes above ₹300."""
+    _, fast = slow_and_fast(chat)
+    chat.say(LIMITS, "What would you like?")
+    chat.say("Pani puri, check out", ("add_to_cart", {"dish_id": "D2707"}), CHECK_OUT, "Done")
+    placed = chat.say("yes")
+    assert "order_placed" in placed and "limits still apply" in placed["message"]["content"]
+
+    reply = chat.say("yes snacks", ("search_dishes", {"max_total_budget": 900}), "Which one?")
+    assert last_args(chat)[0]["max_total_budget"] == 300 and last_args(chat)[0]["max_eta_minutes"] == 30
+    assert "Which one?" in reply["message"]["content"]
+
+    chat.say("no limits please", ("search_dishes", {}), "Here")
+    assert last_args(chat)[0] == {}
+
+
+def test_dishes_from_before_the_limits_are_not_offered(chat):
+    slow, _ = slow_and_fast(chat)
+    chat.say("show me food", ("search_dishes", {"query": slow["name"], "limit": 50}), f"1. [[{slow['id']}]]")
+    reply = chat.say(LIMITS, f"How about:\n1. [[{slow['id']}]]")["message"]["content"]
+    assert slow["id"] not in reply
+    assert_within_300_and_30(reply)
+
+
+def test_the_simpler_reply_counts_the_quantity_in_the_budget(chat):
+    chat.say(LIMITS, "What would you like?")
+    failed = ClientError(429, {"error": {"message": "quota"}})
+    reply = chat.say("10 paneer biryani for the office", failed)["message"]["content"]
+    assert "over your budget of ₹300" in reply and "2000" not in reply
+
+
+@pytest.mark.parametrize("message", ["yes snacks", "something spicy", "any food"])
+def test_the_simpler_reply_keeps_both_limits(chat, message):
+    chat.say(LIMITS, "What would you like?")
+    reply = chat.say(message, ClientError(429, {"error": {"message": "quota"}}))["message"]
+    assert reply["mode"] == "fallback"
+    if "Which limit should I relax?" not in reply["content"]:
+        assert_within_300_and_30(reply["content"])
+
+
+# --- Staying within the free Gemini quota ---
+
+
+@pytest.fixture
+def two_models(monkeypatch, gemini):  # noqa: F811
+    """Remember which model was asked. The first one is at its rate limit."""
+    asked = []
+    make_client = genie.genai.Client
+
+    def client_with_a_busy_model(**kwargs):
+        client = make_client(**kwargs)
+        answer = client.aio.models.generate_content
+
+        async def generate_content(model, **rest):
+            asked.append(model)
+            if model == "first":
+                raise ClientError(429, {"error": {"message": "quota"}})
+            return await answer(**rest)
+
+        return SimpleNamespace(
+            aio=SimpleNamespace(models=SimpleNamespace(generate_content=generate_content), aclose=client.aio.aclose)
+        )
+
+    monkeypatch.setattr(genie.genai, "Client", client_with_a_busy_model)
+    monkeypatch.setattr(settings, "gemini_model", "first")
+    monkeypatch.setattr(settings, "gemini_fallback_model", "second")
+    return asked
+
+
+def test_the_second_free_model_answers_when_the_first_is_at_its_limit(chat, two_models):
+    message = chat.say("something spicy", SEARCH, "Which one?")["message"]
+    assert (message["content"], message["mode"], message["model"]) == ("Which one?", "gemini", "second")
+    assert two_models == ["first", "second", "second"]  # the busy one is asked once per message
+
+
+def test_the_simpler_reply_is_used_when_both_models_fail(chat, two_models):
+    message = chat.say("something spicy", ClientError(429, {"error": {"message": "quota"}}))["message"]
+    assert message["mode"] == "fallback" and two_models == ["first", "second"]
+
+
+def test_the_same_search_runs_once_and_then_the_model_must_answer(chat):
+    """From the live test: seven searches that all meant the same after the server applied limits and profile."""
+    same = [
+        {"diet": "veg", "max_eta_minutes": 30, "city": "Bengaluru", "exclude_allergens": ["peanut"], "open_only": True},
+        {"max_eta_minutes": 35, "max_total_budget": 300, "open_only": True},
+        {"city": "bengaluru", "max_spice": 5},
+    ]
+    steps = [("search_dishes", args) for args in same]
+    chat.say(LIMITS, *steps, ("search_dishes", {"query": "dosa"}))  # after two repeats a tool call is not accepted
+    assert len(last_args(chat)) == 1
+
+
+def test_a_different_search_still_runs(chat):
+    chat.say("food", SEARCH, ("search_dishes", {"min_spice": 1}), ("search_dishes", {"query": "dosa"}), "Which one?")
+    assert len(last_args(chat)) == 3
+
+
+def test_tool_calls_per_message_are_capped(chat, monkeypatch):
+    monkeypatch.setattr(genie, "MAX_TOOL_CALLS", 2)
+    steps = [("search_dishes", {"max_price": price}) for price in (100, 200, 300)]
+    chat.say("food", *steps)
+    assert len(last_args(chat)) == 2
+    chat.say("more food", steps, "Which one?")  # all in one step
+    assert len(last_args(chat)) == 2
+
+
+# --- No developer text for users ---
+
+
+@pytest.mark.parametrize("message", ["egg fried rice", "something spicy", "hello", "check out", "add and stop"])
+def test_replies_have_no_developer_text(client, gemini, message):  # noqa: F811
+    chat = Chat(client, gemini)
+    chat.client.patch("/api/v1/auth/me", headers=chat.headers, json={"allergens": ["egg", "peanut"]})
+    steps = [("add_to_cart", {"dish_id": "D0001"})] if message == "add and stop" else []
+    reply = chat.say(message, *steps, ClientError(429, {"error": {"message": "quota"}}))["message"]
+    assert reply["mode"] == "fallback"
+    assert not re.search(r"API|\.env|KEY|Gemini|fallback|Error|add_to_cart", reply["content"])
 
 
 def test_when_nothing_matches_the_server_asks_which_limit_to_relax(chat):

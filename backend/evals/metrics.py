@@ -18,9 +18,7 @@ def actual_model_used(configured_mode: str, events: list[dict], gemini_model: st
     message_event = next((event for event in events if event.get("type") == "message"), {})
     if message_event.get("mode") == "fallback":
         return "local_fallback"
-    if "Gemini API unavailable:" in str(message_event.get("content", "")):
-        return "local_fallback"
-    return gemini_model
+    return message_event.get("model") or gemini_model
 
 
 def summarize_intents(intent_results: list[dict]) -> dict:

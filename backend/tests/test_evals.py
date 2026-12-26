@@ -28,13 +28,16 @@ def test_actual_model_classifies_gemini_failure_fallback():
     events = [
         {
             "type": "message",
-            "mode": "gemini",
-            "content": "*(Gemini API unavailable: ResourceExhausted — switched to local safe fallback.)*",
+            "mode": "fallback",
+            "model": "gemini-3.1-flash-lite",
+            "content": "A simpler answer.",
         }
     ]
 
     assert actual_model_used("gemini", events, "gemini-3.8-flash") == "local_fallback"
     assert actual_model_used("local_fallback", events, "gemini-3.8-flash") == "local_fallback"
+    second_model = [{"type": "message", "mode": "gemini", "model": "gemini-3.1-flash-lite"}]
+    assert actual_model_used("gemini", second_model, "gemini-3.8-flash") == "gemini-3.1-flash-lite"
 
 
 def test_actual_model_and_summary_report_real_metrics_and_unavailable_cost():

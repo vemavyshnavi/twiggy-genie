@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 from typing import Any, AsyncGenerator, Optional
 
@@ -24,9 +25,17 @@ from app.db.models import ChatMessage, ChatState, Dish, OrderConfirmation, User
 from app.guardrails.safety import normalize_allergens, normalize_diet
 from app.mcp_server import execute_mcp_tool_for_user
 from app.services import commerce
+from app.services.geo import calculate_pricing
 
 # Longest wait for one Gemini request, including the SDK's own retries.
 GEMINI_TIMEOUT_SECONDS = 30.0
+# Limits for one user message, so one question cannot use up the free quota.
+MAX_GEMINI_STEPS = 6
+MAX_TOOL_CALLS = 8
+
+BUSY_NOTICE = "*(I am very busy right now, so this is a simpler answer.)*"
+
+logger = logging.getLogger("uvicorn.error")  # shown in the server log
 
 
 def _build_system_prompt(user: User, chat_budget: Optional[float], chat_max_eta: Optional[int]) -> str:
@@ -229,6 +238,7 @@ STATE_CHANGING_TOOLS = frozenset(
 
 
 CART_TOOLS = ("add_to_cart", "update_cart_item", "remove_from_cart", "clear_cart", "prepare_order")
+SEARCH_TOOLS = ("search_dishes", "search_restaurants", "get_menu")
 TIME_LIMITED_TOOLS = ("search_restaurants", "search_dishes", "add_to_cart", "prepare_order")
 
 # The assistant may only propose these. They are saved after the user's own yes.
@@ -250,8 +260,10 @@ def _lower_limit(requested: Any, budget: float) -> float:
 class _Turn:
     """Runs the assistant's tool calls for one chat turn, with the limits the model cannot override."""
 
-    def __init__(self, user_id: int, budget: Optional[float], max_eta: Optional[int], message: str):
-        self.user_id = user_id
+    def __init__(self, user: User, budget: Optional[float], max_eta: Optional[int], message: str):
+        self.user_id = user.id
+        self._defaults = {"city": user.city.lower(), "diet": user.diet, "allergens": set(user.allergens or [])}
+        self._answers: dict[str, dict] = {}  # results of the searches made in this turn
         self.may_empty_cart = asks_to_remove(message)
         self.conflict: Optional[dict] = None  # the dish to add if the user agrees to replace the cart
         self.budget = budget
@@ -261,6 +273,41 @@ class _Turn:
         self.trace: list[dict] = []
         self.preview: Optional[dict] = None  # latest order preview still matching the cart
         self.proposed_changes: dict[str, Any] = {}
+
+    def limits_text(self) -> str:
+        limits = [f"a total of ₹{self.budget:.0f}"] if self.budget else []
+        limits += [f"{self.max_eta} minutes"] if self.max_eta else []
+        return " and ".join(limits)
+
+    def earlier_answer(self, name: str, args: dict) -> Optional[dict]:
+        """The result of the same search made earlier in this turn, if any."""
+        return self._answers.get(self._search_key(name, args))
+
+    def _search_key(self, name: str, args: dict) -> str:
+        """Searches that must return the same dishes get the same key, for example with the profile's own diet."""
+        args = {k: v for k, v in args.items() if v is not None}
+        self._apply_limits(name, args)
+        if name == "search_dishes":
+            args.pop("limit", None)
+            usual = {
+                "city": str(args.get("city", "")).strip().lower() == self._defaults["city"],
+                "diet": normalize_diet(args.get("diet")) == self._defaults["diet"],
+                "exclude_allergens": set(normalize_allergens(args.get("exclude_allergens") or []))
+                <= self._defaults["allergens"],
+                "open_only": args.get("open_only") is True,
+                "min_spice": args.get("min_spice") == 0,
+                "max_spice": (args.get("max_spice") or 0) >= 5,
+            }
+            args = {k: v for k, v in args.items() if not usual.get(k)}
+        return json.dumps([name, args], sort_keys=True, default=str)
+
+    def _apply_limits(self, name: str, args: dict) -> None:
+        if self.budget and name == "search_dishes":
+            args["max_total_budget"] = _lower_limit(args.get("max_total_budget"), self.budget)
+        if self.budget and name == "prepare_order":
+            args["max_budget"] = _lower_limit(args.get("max_budget"), self.budget)
+        if self.max_eta and name in TIME_LIMITED_TOOLS:
+            args["max_eta_minutes"] = int(_lower_limit(args.get("max_eta_minutes"), self.max_eta))
 
     def call(self, name: str, args: dict) -> dict:
         args = dict(args)
@@ -281,12 +328,8 @@ class _Turn:
         elif name == "update_user_preferences":
             result = self._update_preferences(args)
         else:
-            if self.budget and name == "search_dishes":
-                args["max_total_budget"] = _lower_limit(args.get("max_total_budget"), self.budget)
-            if self.budget and name == "prepare_order":
-                args["max_budget"] = _lower_limit(args.get("max_budget"), self.budget)
-            if self.max_eta and name in TIME_LIMITED_TOOLS:
-                args["max_eta_minutes"] = int(_lower_limit(args.get("max_eta_minutes"), self.max_eta))
+            search_key = self._search_key(name, args) if name in SEARCH_TOOLS else None
+            self._apply_limits(name, args)
             if name == "add_to_cart":
                 args.pop("replace_cart_if_different_restaurant", None)  # only the user's yes may replace a cart
             result = execute_mcp_tool_for_user(name, args, self.user_id)
@@ -295,6 +338,8 @@ class _Turn:
             if name == "get_menu" and result["ok"]:
                 dishes = [dish for dish in result["dishes"] if self._within_limits(dish)]
                 result = {**result, "dishes": dishes, "returned_count": len(dishes)}
+            if search_key and result["ok"]:
+                self._answers[search_key] = result
 
         if result["ok"] and name in STATE_CHANGING_TOOLS:
             self.preview = None  # it may no longer match
@@ -325,8 +370,11 @@ class _Turn:
         return [i["dish_id"] for i in items] == [str(args.get("dish_id", "")).strip().upper()]
 
     def _within_limits(self, dish: dict) -> bool:
-        return (not self.budget or dish["estimated_total_with_fees"] <= self.budget) and (
-            not self.max_eta or dish["eta_minutes"] <= self.max_eta
+        return self.allows(dish["estimated_total_with_fees"], dish["eta_minutes"])
+
+    def allows(self, total: Optional[float], eta: Optional[int]) -> bool:
+        return (not self.budget or total is None or total <= self.budget) and (
+            not self.max_eta or eta is None or eta <= self.max_eta
         )
 
     def note_for_model(self, name: str) -> dict:
@@ -445,6 +493,13 @@ def _grounded(db: Session, user: User, text: str, recent: list[ChatMessage], tur
     limits = [settings.high_value_order_threshold, user.max_budget, turn.budget, turn.max_eta]
     names = [row[0] for row in db.query(Dish.name).distinct()]
     checked, about = Checker(turn.facts, names, said, [float(n) for n in limits if n]).check(text)
+    in_cart = {item["dish_id"] for item in commerce.serialize_cart(db, user)["items"]}
+    dishes = [turn.facts.dishes[i] for i in about if i not in in_cart]
+    # The dish may come from a message sent before the user stated the limit.
+    if not all(turn.allows(dish.get("total") or dish.get("price"), dish.get("eta")) for dish in dishes):
+        if not turn.found:
+            turn.call("search_dishes", {"limit": 5})  # finding none makes the server ask which limit to relax
+        return _server_reply(db, user, turn, turn.found[:5])
     if checked is not None:
         return checked
     return _server_reply(db, user, turn, about or turn.found[:5])
@@ -454,7 +509,8 @@ def _server_reply(db: Session, user: User, turn: _Turn, ids: list[str]) -> str:
     if _state_changed(turn.trace):
         return _cart_line(commerce.serialize_cart(db, user))
     if ids:
-        return f"Here is what I found:\n{dish_list([turn.facts.dishes[i] for i in ids])}\n\nWhich one would you like?"
+        within = f" within {turn.limits_text()}" if turn.limits_text() else ""
+        return f"Here is what I found{within}:\n{dish_list([turn.facts.dishes[i] for i in ids])}\n\nWhich one would you like?"
     return "I do not have checked details for that yet. Which dish or cuisine should I search for?"
 
 
@@ -530,9 +586,11 @@ def _answer_pending(
             return "That order was already placed. You can follow it on the Orders page.", []
         return f"I did not place the order. {exc.message}\n\nSay **check out** when you want a new summary.", []
 
+    limits = _Turn(user, state.max_budget, state.max_eta_minutes, "").limits_text()
     return (
         f"Order **{order['id']}** is placed with **{order['restaurant_name']}**. "
-        f"Total ₹{order['total']:.2f}, arriving in about {order['eta_minutes']} minutes.",
+        f"Total ₹{order['total']:.2f}, arriving in about {order['eta_minutes']} minutes."
+        + (f"\n\nYour limits still apply: {limits}. Say **no limits** to remove them." if limits else ""),
         [{"type": "order_placed", "order": order}],
     )
 
@@ -600,8 +658,7 @@ def _run_deterministic_fallback(user: User, user_message: str, turn: _Turn) -> s
             )
             return (
                 f"⚠️ I can't add **{kw.strip()}** because your profile lists a **{alg}** allergy.\n\n"
-                f"Here are safe, open alternatives in **{user.city}**:\n{alt_lines}\n\n"
-                "*(Tip: Add `GEMINI_API_KEY` in `backend/.env` for full conversational Genie powered by Gemini.)*"
+                f"Here are safe, open alternatives in **{user.city}**:\n{alt_lines}"
             )
 
     # 4. Extract budget & spice & ETA heuristics
@@ -666,16 +723,17 @@ def _run_deterministic_fallback(user: User, user_message: str, turn: _Turn) -> s
 
     if qty >= 5:
         top = dishes[0]
-        est_total = top["price"] * qty * 1.05 + 35
-        return (
-            exact_miss_note
-            + f"⚠️ That's a large high-value order! **{qty}× {top['name']}** (`{top['id']}`) from **{top['restaurant_name']}** "
-            f"comes to approximately **₹{est_total:.0f}** (including GST & delivery)"
-            + (f", which exceeds your saved budget of ₹{user.max_budget:.0f}" if user.max_budget and est_total > user.max_budget else "")
-            + f" and is above our ₹{settings.high_value_order_threshold} safeguard threshold.\n\n"
-            + "Please **confirm explicitly** if you'd like me to proceed with this high-value order and verify your delivery address: "
-            + f"**{user.address_label}**."
+        total = calculate_pricing(top["price"] * qty, top["distance_km"])["total"]
+        order = (
+            f"{exact_miss_note}**{qty}× {top['name']}** (`{top['id']}`) from **{top['restaurant_name']}** "
+            f"comes to about **₹{total:.0f}** with GST and delivery"
         )
+        budgets = [limit for limit in (turn.budget, user.max_budget) if limit]
+        if budgets and total > min(budgets):
+            return f"{order}. That is over your budget of ₹{min(budgets):.0f}. Would you like fewer, or a higher budget?"
+        if total > settings.high_value_order_threshold:
+            order += f", which is above ₹{settings.high_value_order_threshold}, so I will ask you to confirm twice"
+        return f"{order}. Should I add it, for delivery to **{user.address_label}**?"
 
     lines = [
         f"- **{d['name']}** (`{d['id']}`) — {d['restaurant_name']} | ₹{d['price']:.0f} (total ~₹{d['estimated_total_with_fees']:.0f}) | spice {d['spice_level']}/5 | ETA {d['eta_minutes']} min"
@@ -686,8 +744,7 @@ def _run_deterministic_fallback(user: User, user_message: str, turn: _Turn) -> s
         + (f" (excluding {', '.join(user.allergens)})" if user.allergens else "")
         + ":\n"
         + "\n".join(lines)
-        + "\n\nTell me which dish ID you'd like to add to your cart! I will always show the final total & ask before ordering.\n"
-        + "*(Running in local fallback mode — add `GEMINI_API_KEY` to `backend/.env` for full Gemini tool-calling chat.)*"
+        + "\n\nTell me which dish ID you'd like to add to your cart! I will always show the final total & ask before ordering."
     )
 
 
@@ -719,7 +776,11 @@ def _cart_line(cart: dict) -> str:
 
 def _reply_after_partial_turn(cart: dict, tool_trace: list[dict]) -> str:
     """Say what is already done when Gemini fails after changing something."""
-    done = ", ".join(f"`{t['tool']}`" for t in tool_trace if t["ok"] and t["tool"] in STATE_CHANGING_TOOLS)
+    labels = {
+        "add_to_cart": "added to your cart", "update_cart_item": "changed a quantity", "clear_cart": "cleared your cart",
+        "remove_from_cart": "removed a dish", "cancel_order": "cancelled an order", "update_user_preferences": "updated your profile",
+    }  # fmt: skip
+    done = ", ".join(labels[t["tool"]] for t in tool_trace if t["ok"] and t["tool"] in STATE_CHANGING_TOOLS)
     return (
         f"I lost the connection before finishing, but these steps are already done: {done}.\n\n{_cart_line(cart)}\n\n"
         "Please check this before asking again, so nothing is done twice."
@@ -751,9 +812,10 @@ async def run_genie_turn_stream(
     db.commit()
 
     user_id = user.id
-    turn = _Turn(user_id, state.max_budget, state.max_eta_minutes, user_message)
+    turn = _Turn(user, state.max_budget, state.max_eta_minutes, user_message)
     events: list[dict] = []
     mode = "gemini" if settings.gemini_api_key.strip() else "fallback"
+    model = None
     answered = _answer_pending(db, user, state, pending, user_message) if pending else None
 
     if answered:
@@ -768,12 +830,12 @@ async def run_genie_turn_stream(
         final_text = ""
         async for event in _run_gemini(db, user, session_id, user_message, turn):
             if event["type"] == "final_text":
-                final_text = event["content"]
+                final_text, mode, model = event["content"], event["mode"], event["model"]
             else:
                 yield event
 
     # The server writes any question that a yes would act on, so the user always sees exactly what it means.
-    notice = final_text.split("\n\n", 1)[0] + "\n\n" if final_text.startswith("*(Gemini API unavailable") else ""
+    notice = f"{BUSY_NOTICE}\n\n" if final_text.startswith(BUSY_NOTICE) else ""
     if turn.proposed_changes:
         profile = execute_mcp_tool_for_user("get_user_profile", {}, user_id)["profile"]
         final_text = notice + _profile_reply(turn.proposed_changes, profile)
@@ -796,11 +858,27 @@ async def run_genie_turn_stream(
     )
     db.commit()
 
-    yield {"type": "message", "content": final_text, "mode": mode}
+    yield {"type": "message", "content": final_text, "mode": mode, "model": model}
     for event in events:
         yield event
     yield {"type": "cart_update", "cart": commerce.serialize_cart(db, user)}
     yield {"type": "done", "mode": mode}
+
+
+async def _ask_gemini(client: genai.Client, models: list[str], contents: list, config: Any) -> Any:
+    """Ask the first model. If it fails, ask the next one, and stay with it for the rest of the message."""
+    while True:
+        try:
+            return await asyncio.wait_for(
+                client.aio.models.generate_content(model=models[0], contents=contents, config=config),
+                timeout=GEMINI_TIMEOUT_SECONDS,
+            )
+        except Exception as exc:
+            quota = re.findall(r"quotaId\W+(\w+)", str(exc))
+            logger.warning("Gemini %s failed: %s %s %s", models[0], type(exc).__name__, getattr(exc, "code", ""), quota)
+            if len(models) == 1:
+                raise
+            models.pop(0)
 
 
 async def _run_gemini(
@@ -829,30 +907,30 @@ async def _run_gemini(
         temperature=0.2,
         automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
     )
-    max_steps = 8
+    models = list(dict.fromkeys(m for m in (settings.gemini_model, settings.gemini_fallback_model) if m))
+    mode = "gemini"
+    tool_calls = repeats = 0
 
     # Give the database connection back to the pool while waiting for Gemini.
     db.commit()
 
     try:
-        for step in range(max_steps):
-            if step == max_steps - 1:  # the last step must be an answer
+        for step in range(MAX_GEMINI_STEPS):
+            must_answer = step == MAX_GEMINI_STEPS - 1 or repeats > 1 or tool_calls >= MAX_TOOL_CALLS
+            if must_answer:
                 gen_config.tool_config = types.ToolConfig(
                     function_calling_config=types.FunctionCallingConfig(mode=types.FunctionCallingConfigMode.NONE)
                 )
-            response = await asyncio.wait_for(
-                client.aio.models.generate_content(
-                    model=settings.gemini_model,
-                    contents=contents,
-                    config=gen_config,
-                ),
-                timeout=GEMINI_TIMEOUT_SECONDS,
-            )
+            response = await _ask_gemini(client, models, contents, gen_config)
 
             function_calls = response.function_calls or []
             if not function_calls:
                 final_text = response.text or "I'm ready — how can I help with your order?"
                 final_text = _grounded(db, user, final_text, recent, turn)
+                break
+
+            if must_answer:
+                final_text = _server_reply(db, user, turn, turn.found[:5])
                 break
 
             # Append model response content (preserves exact function_call parts & thought signatures)
@@ -862,28 +940,32 @@ async def _run_gemini(
             fn_response_parts: list[types.Part] = []
             for fc in function_calls:
                 args = dict(fc.args or {})
-                yield {"type": "tool_call", "tool": fc.name, "args": args}
-                result = turn.call(fc.name, args)
-                yield {"type": "tool_result", "tool": fc.name, "ok": result["ok"], "summary": _summarize(result)}
-                response_for_model = {**result, **turn.note_for_model(fc.name)}
+                earlier = turn.earlier_answer(fc.name, args)
+                if earlier:
+                    repeats += 1
+                    response_for_model = {**earlier, "note": "You already made this search. Answer the user now."}
+                elif tool_calls >= MAX_TOOL_CALLS:
+                    response_for_model = {"ok": False, "error_code": "TOOL_LIMIT", "error": "Answer the user now."}
+                else:
+                    tool_calls += 1
+                    yield {"type": "tool_call", "tool": fc.name, "args": args}
+                    result = turn.call(fc.name, args)
+                    yield {"type": "tool_result", "tool": fc.name, "ok": result["ok"], "summary": _summarize(result)}
+                    response_for_model = {**result, **turn.note_for_model(fc.name)}
                 fn_response_parts.append(types.Part.from_function_response(name=fc.name, response=response_for_model))
 
             contents.append(types.Content(role="user", parts=fn_response_parts))
         else:
             final_text = _server_reply(db, user, turn, turn.found[:5])
     except Exception as exc:
-        # The evals detect a failed Gemini turn by the "Gemini API unavailable:" text.
-        notice = f"Gemini API unavailable: {type(exc).__name__}"
+        logger.warning("Using the simpler reply after %s", type(exc).__name__)
+        mode = "fallback"
         if turn.preview or turn.proposed_changes or turn.conflict:
-            final_text = f"*({notice}.)*"  # the caller adds the question that is already prepared
+            final_text = BUSY_NOTICE  # the caller adds the question that is already prepared
         elif _state_changed(turn.trace):
-            final_text = f"*({notice}.)*\n\n" + _reply_after_partial_turn(
-                commerce.serialize_cart(db, user), turn.trace
-            )
+            final_text = _reply_after_partial_turn(commerce.serialize_cart(db, user), turn.trace)
         else:
-            final_text = f"*({notice} — switched to local safe fallback.)*\n\n" + _run_deterministic_fallback(
-                user, user_message, turn
-            )
+            final_text = f"{BUSY_NOTICE}\n\n" + _run_deterministic_fallback(user, user_message, turn)
     finally:
         await client.aio.aclose()
-    yield {"type": "final_text", "content": final_text}
+    yield {"type": "final_text", "content": final_text, "mode": mode, "model": models[0]}

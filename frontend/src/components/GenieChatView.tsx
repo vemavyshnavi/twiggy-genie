@@ -345,7 +345,7 @@ export function GenieChatView({
                   : 'bg-amber-50 text-amber-700 ring-1 ring-amber-200'
               }`}
             >
-              {chatMode.mode === 'gemini' ? `Gemini · ${chatMode.model}` : 'Local Fallback (no API key)'}
+              {chatMode.mode === 'gemini' ? `Gemini · ${chatMode.model}` : 'Basic mode'}
             </span>
             {messages.length > 0 && (
               <button

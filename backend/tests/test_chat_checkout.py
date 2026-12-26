@@ -31,17 +31,17 @@ def client():
 
 @pytest.fixture
 def gemini(monkeypatch):
-    """A fake model that follows a script: tool calls as (name, args), or text that ends the turn."""
+    """A fake model that follows a script: tool calls as (name, args), a list of them, or text that ends the turn."""
     script: list = []
 
     async def generate_content(**_):
         step = script.pop(0)
         if isinstance(step, Exception):
             raise step
-        call = types.FunctionCall(name=step[0], args=step[1]) if isinstance(step, tuple) else None
-        part = types.Part(function_call=call) if call else types.Part(text=step)
+        calls = [step] if isinstance(step, tuple) else step if isinstance(step, list) else []
+        parts = [types.Part(function_call=types.FunctionCall(name=n, args=a)) for n, a in calls]
         return types.GenerateContentResponse(
-            candidates=[types.Candidate(content=types.Content(role="model", parts=[part]))]
+            candidates=[types.Candidate(content=types.Content(role="model", parts=parts or [types.Part(text=step)]))]
         )
 
     async def aclose():
@@ -49,6 +49,7 @@ def gemini(monkeypatch):
 
     fake = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=generate_content), aclose=aclose))
     monkeypatch.setattr(settings, "gemini_api_key", "test-key")
+    monkeypatch.setattr(settings, "gemini_fallback_model", "")  # a failing step ends the script; other tests set it
     monkeypatch.setattr(genie.genai, "Client", lambda **_: fake)
     return script
 
@@ -160,7 +161,7 @@ def test_order_above_2000_needs_a_second_yes(chat):
 
 def test_preview_survives_a_gemini_failure(chat):
     shown = chat.say("Add a dosa and check out", ADD_DOSA, CHECK_OUT, RuntimeError("gone"))
-    assert "Gemini API unavailable: RuntimeError" in shown["message"]["content"]
+    assert shown["message"]["mode"] == "fallback"
     assert "Reply **yes**" in shown["message"]["content"]
     assert "order_placed" in chat.say("yes")
 

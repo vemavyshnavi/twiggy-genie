@@ -25,14 +25,17 @@ A new field in a tool result must also be added there, or MCP clients will not s
 - **Yes in chat** (`agent/intent.py`, `_answer_pending` in `agent/genie.py`): a clear yes counts only as the very next
   message after a shown preview. It uses the same approve and confirm steps as the button. Above ₹2,000 it needs two.
 - **Budget and delivery time stated in chat** are stored in `chat_states`. The budget is enforced in search and
-  checkout, the time limit in search, add and checkout, in chat and on the web pages. The strictest wins. Both are
-  cleared after an order or when the chat is cleared. External MCP clients pass their own `max_budget` and
+  checkout, the time limit in search, add and checkout, in chat and on the web pages. The strictest wins. Both stay
+  until the user relaxes them or clears the chat, also after an order. External MCP clients pass their own `max_budget` and
   `max_eta_minutes`. If the limits leave no dish, the server asks which one to relax (`_relax_question`).
 - **Dish details in replies** (`agent/grounding.py`): the model writes `[[D0001]]` and the server fills in name, ID,
   price and time. If anything the model typed does not match a tool result, the server writes the reply instead.
 - **Replacing a cart from another restaurant**: the model cannot set the flag, or empty the cart unless the user's
   words ask for it. The server asks, and only a yes as the very next message replaces an unchanged cart. MCP clients
   are refused by default and replace only with `replace_cart_if_different_restaurant=true`.
+- **Gemini use per message**: at most `MAX_GEMINI_STEPS` requests and `MAX_TOOL_CALLS` tools. A search that means the same
+  runs once. If `GEMINI_MODEL` fails, `GEMINI_FALLBACK_MODEL` (free, own quota) is asked, then the simpler reply.
+  The status is written to the server log. Users never see model errors or setup text.
 - **Diet, allergens and saved budget**: the in-app AI can only propose a change; the user's yes saves it.
 - **Closed restaurants** (`services/hours.py`): `is_open: false` is always refused. Opening hours, in India time, count
   only with `ENFORCE_OPENING_HOURS=true`. Default off, because the official tests may order D0001 at night.

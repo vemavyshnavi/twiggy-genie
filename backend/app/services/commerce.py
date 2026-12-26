@@ -507,13 +507,6 @@ def _require_fast_enough(
     )
 
 
-def _clear_chat_limits(db: Session, user: User) -> None:
-    """A budget or delivery time stated in chat is for one order. The caller commits."""
-    db.query(ChatState).filter(ChatState.user_id == user.id).update(
-        {ChatState.max_budget: None, ChatState.max_eta_minutes: None}, synchronize_session="fetch"
-    )
-
-
 def _check_checkout_budget(
     db: Session,
     user: User,
@@ -1318,8 +1311,6 @@ def confirm_order(
     cart = get_or_create_cart(db, user)
     db.query(CartItem).filter(CartItem.cart_id == cart.id).delete()
     cart.restaurant_id = None
-    if source != "mcp":
-        _clear_chat_limits(db, user)
 
     db.commit()
     _log_audit(
