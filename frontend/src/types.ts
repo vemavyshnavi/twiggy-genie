@@ -174,3 +174,10 @@ export interface EvalReport {
     detail: string
   }>
 }
+
+export interface OrderStatusUpdate {
+  order_id: string
+  status: string
+  restaurant_name: string
+  eta_minutes: number
+}

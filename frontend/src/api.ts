@@ -161,28 +161,43 @@ export const api = {
     if (!res.ok || !res.body) {
       throw new Error(`Chat stream failed (${res.status})`)
     }
-    const reader = res.body.getReader()
-    const decoder = new TextDecoder()
-    let buffer = ''
-    while (true) {
-      const { value, done } = await reader.read()
-      if (done) break
-      buffer += decoder.decode(value, { stream: true })
-      const chunks = buffer.split('\n\n')
-      buffer = chunks.pop() || ''
-      for (const chunk of chunks) {
-        const line = chunk.trim()
-        if (!line.startsWith('data:')) continue
-        const jsonStr = line.slice(5).trim()
-        if (!jsonStr) continue
-        try {
-          onEvent(JSON.parse(jsonStr))
-        } catch {
-          // ignore malformed SSE chunk
-        }
+    await readEvents(res.body, onEvent)
+  },
+
+  // Stays open and reports this user's order statuses. Resolves when the server ends the stream.
+  watchOrders: async (onEvent: (event: Record<string, unknown>) => void, signal: AbortSignal): Promise<number> => {
+    const token = getStoredToken()
+    const res = await fetch(`${API_BASE}/api/v1/chat/order-updates`, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+      signal,
+    })
+    if (res.ok && res.body) await readEvents(res.body, onEvent)
+    return res.status
+  },
+}
+
+async function readEvents(body: ReadableStream<Uint8Array>, onEvent: (event: Record<string, unknown>) => void) {
+  const reader = body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+  while (true) {
+    const { value, done } = await reader.read()
+    if (done) break
+    buffer += decoder.decode(value, { stream: true })
+    const chunks = buffer.split('\n\n')
+    buffer = chunks.pop() || ''
+    for (const chunk of chunks) {
+      const line = chunk.trim()
+      if (!line.startsWith('data:')) continue
+      const jsonStr = line.slice(5).trim()
+      if (!jsonStr) continue
+      try {
+        onEvent(JSON.parse(jsonStr))
+      } catch {
+        // ignore malformed SSE chunk
       }
     }
-  },
+  }
 }
 
 export function getMcpEndpointUrl(): string {

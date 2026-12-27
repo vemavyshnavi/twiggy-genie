@@ -20,7 +20,7 @@ import {
   X,
 } from 'lucide-react'
 import { api } from '../api'
-import type { Cart, ChatMessage, Order, OrderConfirmation, ToolTrace, User } from '../types'
+import type { Cart, ChatMessage, Order, OrderConfirmation, OrderStatusUpdate, ToolTrace, User } from '../types'
 import { canListen, canSpeak, speak, stopSpeaking, useMic } from '../voice'
 import { SafeMarkdown } from './SafeMarkdown'
 
@@ -94,7 +94,36 @@ export function GenieChatView({
   const [highValueChecked, setHighValueChecked] = useState(false)
   const [confirmingOrder, setConfirmingOrder] = useState(false)
   const [addressOverride, setAddressOverride] = useState(user.address_label)
+  const [orderUpdates, setOrderUpdates] = useState<OrderStatusUpdate[]>([]) // latest status of each order
   const endRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    const stop = new AbortController()
+    let retry: ReturnType<typeof setTimeout>
+    const watch = async () => {
+      let status = 0
+      try {
+        status = await api.watchOrders((ev) => {
+          if (ev.type !== 'order_status') return
+          const update = ev as unknown as OrderStatusUpdate
+          setOrderUpdates((prev) => {
+            // The same status arrives again after a reconnect; keeping the list as it is avoids a needless scroll.
+            const known = prev.find((o) => o.order_id === update.order_id)
+            if (known?.status === update.status) return prev
+            return known ? prev.map((o) => (o === known ? update : o)) : [...prev, update]
+          })
+        }, stop.signal)
+      } catch {
+        // a dropped connection: try again below
+      }
+      if (!stop.signal.aborted && status !== 401) retry = setTimeout(watch, 5000)
+    }
+    watch()
+    return () => {
+      stop.abort()
+      clearTimeout(retry)
+    }
+  }, [])
 
   useEffect(() => {
     setAddressOverride(user.address_label)
@@ -107,7 +136,7 @@ export function GenieChatView({
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: 'smooth' })
-  }, [messages, liveTools, sending, confirmation])
+  }, [messages, liveTools, sending, confirmation, orderUpdates])
 
   const showToast = (kind: 'ok' | 'err', text: string) => {
     setToast({ kind, text })
@@ -465,6 +494,15 @@ export function GenieChatView({
               </div>
             </div>
           )}
+          {orderUpdates.map((o) => (
+            <div key={o.order_id} className="flex justify-start" role="status">
+              <div className="max-w-[85%] rounded-2xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-900">
+                Order <b>{o.order_id}</b> from {o.restaurant_name} is <b>{o.status.replace(/_/g, ' ').toLowerCase()}</b>
+                {o.status === 'DELIVERED' || o.status === 'CANCELLED' ? '.' : ` (estimated ${o.eta_minutes} minutes).`}
+              </div>
+            </div>
+          ))}
+
           {previewInChat && previewCard}
           <div ref={endRef} />
         </div>
