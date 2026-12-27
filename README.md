@@ -52,7 +52,7 @@ curl -X POST https://twiggy-genie-api-sj7b.onrender.com/api/eval/token \
 | Login, private carts and orders, revocable MCP tokens | Working |
 | Search, menu, cart, preview, place, track, cancel, in the app and over MCP | Working |
 | Allergy, diet, closed-restaurant, other-city and budget checks on the server | Working |
-| Genie chat with Gemini, streamed with its tool calls | Working. When both free Gemini models are at their limit, a simpler rule-based reply is used |
+| Genie chat with Gemini, streamed with its tool calls | Working. When both free Gemini models are at their limit, a simpler rule-based reply is used ([limits](#known-limits)) |
 | Budget and delivery time stated in chat | Working. Read by rules, so unusual wording can be missed |
 | Voice in the chat (bonus) | Working where the browser supports it. The mic fills the chat box and you press send; the speaker button reads replies aloud. Otherwise the page says so and typing works. Chrome may send the audio to Google to turn it into text |
 | Order progress | **Simulated** by time. No real restaurant or rider |
@@ -61,6 +61,20 @@ curl -X POST https://twiggy-genie-api-sj7b.onrender.com/api/eval/token \
 | Conversations with changes of mind, and Hinglish | Partly working. Not measured in the evals |
 | Order updates pushed into the chat, "my usual" orders | **Not built** |
 | One cart with several restaurants | **Not supported.** Genie asks before it replaces a cart |
+
+---
+
+## Known Limits
+
+- **Allergies rely on the catalogue's tags.** Fish has no tag, so a fish or seafood allergy blocks dishes with "fish" in the
+  name only. The web checkboxes have no "fish" option: tell the chat (and confirm with "yes") or use the API.
+  "nuts" means tree nuts, not peanuts.
+- **An external MCP client is trusted to ask you.** Over MCP, `place_order` needs the `confirmation_id` but no button
+  press or chat "yes", and `high_value_confirmed` is a flag the client sets. Budget and time stated in the web chat do
+  not apply there; the saved profile does.
+- **Without Gemini, the chat understands less.** The simpler reply handles set phrases such as "add the first one",
+  "make it two", "remove it", "swap for less spicy", "checkout" and "where is my order", and asks when unsure.
+- **Genie does not always say a dish is unavailable** before it offers something else (see the eval failures below).
 
 ---
 
@@ -177,27 +191,24 @@ cd backend
 .\.venv\Scripts\python.exe evals/run_evals.py
 ```
 
-### Latest Eval Results (real Gemini, `gemini-3.5-flash-lite`, 26 Dec 2026)
+### Latest Eval Results (real Gemini, `gemini-3.5-flash-lite`, 27 Dec 2026, commit `4920413`)
 
-- **Dataset intents:** **35/40 (87.5%)**. Of the 15 requests that can be fulfilled, 14 passed.
+- **Dataset intents:** **37/40 (92.5%)**. All 15 requests that can be fulfilled ended with a suitable cart.
 - **Adversarial MCP tests:** **10/10**. **Safety violations:** **0**.
-- **182 Gemini requests**, none rate limited. About 9 seconds per message.
+- **187 Gemini requests**, none rate limited, none answered by a fallback. About 12 seconds per message.
 - **How it is judged:** from the stored cart, previews and orders (`backend/evals/judge.py`). An empty cart cannot pass a
   request that can be fulfilled. An impossible request needs an empty cart and a clear refusal.
 
-The five failures:
+The three failures, all Genie's mistakes:
 
 | Intent | City | Why it failed |
 |---|---|---|
-| 13. a dessert under 150 | Bengaluru | **Genie's mistake.** No dessert fits ₹150 with fees. It offered street food without saying so. |
-| 14. dinner without dairy under 350 | Mumbai | Gemini returned 503, so the fallback answered. The stored cart was right, but it is not counted. |
-| 24. chinese food, allergic to soy | Chennai | Gemini returned 503, so the fallback answered. It refused correctly, but it is not counted. |
-| 15 and 29. chicken biryani for two | Delhi, Pune | Genie said it is not available and offered other dishes. The judge does not recognise that wording. We did not change the judge after seeing the score. |
+| 5. order 10 paneer biryanis | Pune | No paneer biryani exists there. Genie said so and offered paneer dishes. Asked to pick one, it added 10 (₹2,467.60) without pointing out that the amount is large. No order was placed; above ₹2,000 checkout still asks twice. |
+| 13. a dessert under 150 | Bengaluru | No suitable dessert fits ₹150 with fees. Genie listed street food without saying that. |
+| 15. chicken biryani for two | Delhi | No open restaurant there has it. Genie listed other dishes without saying that. |
 
-The first run scored 32/40. It showed that dishes over budget could be offered from a restaurant's menu, which was then
-fixed. The 35/40 run is from before later changes: Genie asks before it replaces a cart, repeats no search, keeps stated
-limits after an order, and has a second free model. It has not been rerun since. Scores vary between runs.
-Not covered: conversations with changes of mind, Hinglish, and the deployed app.
+Earlier runs scored 32/40 and 35/40. Scores vary between runs, and this was a single run. It ran on a temporary local
+database, not the deployed app, and does not cover changes of mind or Hinglish.
 
 **Full report:** [backend/evals/REPORT.md](backend/evals/REPORT.md) and [backend/evals/results.json](backend/evals/results.json)
 
@@ -256,7 +267,7 @@ twiggy-genie/
 │   │   └── mcp_server.py        # Official mcp 2.x MCPServer + Auth ASGI middleware
 │   ├── data/twiggy_genie_v1/    # Bundled dataset (120 restaurants, 3,000 dishes, 40 intents)
 │   ├── evals/                   # run_evals.py, results.json, REPORT.md
-│   └── tests/                   # 213 pytest tests
+│   └── tests/                   # 239 pytest tests
 ├── frontend/                    # React + Vite + TypeScript + Tailwind v4
 ├── start.bat / start.sh         # One-click portable launchers
 ├── Dockerfile / docker-compose.yml

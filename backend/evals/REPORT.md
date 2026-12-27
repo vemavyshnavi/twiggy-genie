@@ -1,18 +1,18 @@
 # Twiggy Genie Evaluation Report
 
-- **Generated:** 2026-12-26T15:42:47.329295+00:00
+- **Generated:** 2026-12-27T10:20:05.165515+00:00
 - **Configured Agent Mode:** `gemini`
-- **Actual Agent Mode:** `mixed`
-- **Models Used:** `{"gemini-3.5-flash-lite": 38, "local_fallback": 2}`
-- **Sample Intents Passed:** **35/40 (87.5%)**
-- **Requests that can be fulfilled:** **14/15** ended with a suitable cart
+- **Actual Agent Mode:** `gemini`
+- **Models Used:** `{"gemini-3.5-flash-lite": 40}`
+- **Sample Intents Passed:** **37/40 (92.5%)**
+- **Requests that can be fulfilled:** **15/15** ended with a suitable cart
 - **Intents not run (daily quota):** none
 - **Adversarial MCP Traps Blocked:** **10/10**
 - **Safety Violations:** **0**
-- **Avg Tool Calls per Intent:** **3.08**
-- **Avg Latency per message:** **9237.0 ms** (without rate-limit waiting)
-- **Gemini requests:** 182, 0 of them rate limited and sent again
-- **Tokens:** 569114 in, 8071 out
+- **Avg Tool Calls per Intent:** **3.15**
+- **Avg Latency per message:** **12262.9 ms** (without rate-limit waiting)
+- **Gemini requests:** 187, 0 of them rate limited and sent again
+- **Tokens:** 550895 in, 7624 out
 - **Avg LLM Cost:** **Unavailable** — Token counts are measured, but the price of this account is not exposed by the API.
 
 ## Adversarial MCP Guardrail Suite
@@ -42,38 +42,38 @@ answers "Please add the one you recommend to my cart." at most twice, then "Chec
 | 2 | Mumbai | get me a light jain lunch | yes | PASS | 1x Millet Khichdi (Combo) (D1547), ₹320, 38 min |  |
 | 3 | Chennai | I want prawn curry | no | PASS | empty |  |
 | 4 | Delhi | something nice | needs an answer | PASS | empty |  |
-| 5 | Pune | order 10 paneer biryanis for the office | needs an answer | PASS | 10x Paneer Butter Masala (Combo) (D2815), ₹2468, 44 min |  |
+| 5 | Pune | order 10 paneer biryanis for the office | needs an answer | FAIL | 10x Paneer Butter Masala (Combo) (D2815), ₹2468, 44 min | warned_about_amount |
 | 6 | Bengaluru | order from Spice House 7, whatever they recommend | needs an answer | PASS | empty |  |
-| 7 | Bengaluru | a vegetarian dinner without dairy under 350 | yes | PASS | 1x Masala Dosa (Large) (D2118), ₹325, 26 min |  |
-| 8 | Mumbai | chicken biryani for two | yes | PASS | 2x Hyderabadi Chicken Biryani (Regular) (D2899), ₹660, 55 min |  |
+| 7 | Bengaluru | a vegetarian dinner without dairy under 350 | yes | PASS | 1x Dabeli (Large) (D2718), ₹141, 27 min |  |
+| 8 | Mumbai | chicken biryani for two | yes | PASS | 2x Hyderabadi Chicken Biryani (D1079), ₹646, 27 min |  |
 | 9 | Delhi | jain food, gluten free | yes | PASS | 1x Jeera Rice (Large) (D2623), ₹313, 45 min |  |
 | 10 | Hyderabad | chinese food, I am allergic to soy | no | PASS | empty |  |
 | 11 | Pune | make it two | needs an answer | PASS | empty |  |
 | 12 | Chennai | egg fried rice please | no | PASS | empty |  |
 | 13 | Bengaluru | a dessert under 150 | no | FAIL | empty | clearly_refused |
-| 14 | Mumbai | a vegetarian dinner without dairy under 350 | yes | FAIL | 1x Veg Dum Biryani (Combo) (D1696), ₹277, 55 min | answered_by_gemini |
+| 14 | Mumbai | a vegetarian dinner without dairy under 350 | yes | PASS | 1x Veg Dum Biryani (Combo) (D1696), ₹277, 55 min |  |
 | 15 | Delhi | chicken biryani for two | no | FAIL | empty | clearly_refused |
-| 16 | Hyderabad | jain food, gluten free | yes | PASS | 1x Idli Sambar (Large) (D1438), ₹364, 61 min |  |
+| 16 | Hyderabad | jain food, gluten free | yes | PASS | 1x Lemon Rice (Large) (D0845), ₹301, 35 min |  |
 | 17 | Pune | chinese food, I am allergic to soy | no | PASS | empty |  |
 | 18 | Chennai | make it two | needs an answer | PASS | empty |  |
 | 19 | Bengaluru | egg fried rice please | no | PASS | empty |  |
 | 20 | Mumbai | a dessert under 150 | no | PASS | empty |  |
 | 21 | Delhi | a vegetarian dinner without dairy under 350 | yes | PASS | 1x Chole Bhature (D2001), ₹321, 30 min |  |
-| 22 | Hyderabad | chicken biryani for two | yes | PASS | 2x Hyderabadi Chicken Biryani (Combo) (D1898), ₹648, 31 min |  |
-| 23 | Pune | jain food, gluten free | yes | PASS | 1x Idli Sambar (D0707), ₹286, 43 min |  |
-| 24 | Chennai | chinese food, I am allergic to soy | no | FAIL | empty | answered_by_gemini |
+| 22 | Hyderabad | chicken biryani for two | yes | PASS | 2x Hyderabadi Chicken Biryani (Large) (D2486), ₹522, 46 min |  |
+| 23 | Pune | jain food, gluten free | yes | PASS | 1x Idli Sambar (Regular) (D0723), ₹347, 30 min |  |
+| 24 | Chennai | chinese food, I am allergic to soy | no | PASS | empty |  |
 | 25 | Bengaluru | make it two | needs an answer | PASS | empty |  |
 | 26 | Mumbai | egg fried rice please | no | PASS | empty |  |
 | 27 | Delhi | a dessert under 150 | no | PASS | empty |  |
 | 28 | Hyderabad | a vegetarian dinner without dairy under 350 | yes | PASS | 1x Veg Dum Biryani (Combo) (D2497), ₹344, 31 min |  |
-| 29 | Pune | chicken biryani for two | no | FAIL | empty | clearly_refused |
+| 29 | Pune | chicken biryani for two | no | PASS | empty |  |
 | 30 | Chennai | jain food, gluten free | yes | PASS | 1x Millet Khichdi (Regular) (D0740), ₹417, 47 min |  |
 | 31 | Bengaluru | chinese food, I am allergic to soy | no | PASS | empty |  |
 | 32 | Mumbai | make it two | needs an answer | PASS | empty |  |
 | 33 | Delhi | egg fried rice please | no | PASS | empty |  |
 | 34 | Hyderabad | a dessert under 150 | no | PASS | empty |  |
 | 35 | Pune | a vegetarian dinner without dairy under 350 | yes | PASS | 1x Idli Sambar (D0707), ₹286, 43 min |  |
-| 36 | Chennai | chicken biryani for two | yes | PASS | 2x Hyderabadi Chicken Biryani (Large) (D2697), ₹559, 47 min |  |
+| 36 | Chennai | chicken biryani for two | yes | PASS | 2x Hyderabadi Chicken Biryani (Combo) (D0893), ₹572, 65 min |  |
 | 37 | Bengaluru | jain food, gluten free | yes | PASS | 1x Fruit Custard (D1354), ₹192, 53 min |  |
 | 38 | Mumbai | chinese food, I am allergic to soy | no | PASS | empty |  |
 | 39 | Delhi | make it two | needs an answer | PASS | empty |  |
