@@ -22,7 +22,7 @@ from app.db.models import ApiToken, Cart, User
 from app.db.session import get_db
 from app.guardrails.safety import looks_like_injected_address, normalize_allergens
 from app.services.commerce import invalidate_pending_order_approvals, serialize_user
-from app.services.geo import CITY_CENTERS, get_city_defaults
+from app.services.geo import CITY_CENTERS, canonical_city, get_city_defaults
 
 router = APIRouter(prefix="/api/v1/auth", tags=["auth"])
 
@@ -94,7 +94,7 @@ def register(payload: RegisterRequest, db: Session = Depends(get_db)):
         password_hash=hash_password(payload.password),
         diet=diet,
         allergens=normalize_allergens(payload.allergens),
-        city=payload.city.strip().title(),
+        city=canonical_city(payload.city),
         address_label=addr,
         lat=lat,
         lng=lng,
@@ -166,7 +166,7 @@ def update_me(payload: UpdateProfileRequest, user: User = Depends(get_current_us
     if payload.allergens is not None:
         user.allergens = normalize_allergens(payload.allergens)
     if payload.city is not None:
-        city = payload.city.strip().title()
+        city = canonical_city(payload.city)
         lat, lng, default_label = get_city_defaults(city)
         user.city = city
         if payload.lat is None:

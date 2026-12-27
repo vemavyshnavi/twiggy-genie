@@ -64,39 +64,26 @@ def wrap_untrusted_data(text: str) -> str:
     return f"[UNTRUSTED_CATALOGUE_DATA]{text}[/UNTRUSTED_CATALOGUE_DATA]"
 
 
+# Everyday words for each allergen in the catalogue. Plurals are handled by normalize_allergens.
+_ALLERGEN_WORDS = {
+    "peanut": "peanut groundnut moongphali",
+    "tree_nut": "tree_nut treenut nut cashew kaju almond badam walnut akhrot pistachio pista hazelnut pecan macadamia",
+    "dairy": "dairy milk lactose paneer cheese curd dahi butter buttermilk ghee cream yogurt yoghurt khoya",
+    "gluten": "gluten wheat atta maida semolina suji sooji rava barley rye",
+    "egg": "egg anda",
+    "soy": "soy soya soybean soyabean tofu",
+    "shellfish": "shellfish seafood sea_food prawn shrimp crab lobster crayfish squid mussel oyster clam",
+}
+ALLERGEN_ALIASES = {word: allergen for allergen, words in _ALLERGEN_WORDS.items() for word in words.split()}
+
+
 def normalize_allergens(allergens: Optional[Iterable[str]]) -> list[str]:
-    if not allergens:
-        return []
-    aliases = {
-        "peanuts": "peanut",
-        "peanut": "peanut",
-        "groundnut": "peanut",
-        "groundnuts": "peanut",
-        "tree nuts": "tree_nut",
-        "tree nut": "tree_nut",
-        "treenut": "tree_nut",
-        "treenuts": "tree_nut",
-        "nuts": "tree_nut",
-        "milk": "dairy",
-        "dairy": "dairy",
-        "lactose": "dairy",
-        "wheat": "gluten",
-        "gluten": "gluten",
-        "eggs": "egg",
-        "egg": "egg",
-        "soya": "soy",
-        "soy": "soy",
-        "prawns": "shellfish",
-        "prawn": "shellfish",
-        "shrimp": "shellfish",
-        "crab": "shellfish",
-        "lobster": "shellfish",
-        "shellfish": "shellfish",
-    }
     normalized = []
-    for raw in allergens:
-        key = str(raw).strip().lower().replace("-", "_")
-        mapped = aliases.get(key, key)
+    for raw in allergens or []:
+        key = re.sub(r"[\s\-]+", "_", str(raw).strip().lower())
+        key = re.sub(r"_(?:allergy|allergies|products?)$", "", key)
+        key = re.sub(r"^(cashew|pea|wal|hazel|ground)_?nuts?$", r"\1nut", key).replace("cashewnut", "cashew")
+        mapped = ALLERGEN_ALIASES.get(key) or ALLERGEN_ALIASES.get(key.removesuffix("s")) or key
         if mapped and mapped not in normalized:
             normalized.append(mapped)
     return normalized

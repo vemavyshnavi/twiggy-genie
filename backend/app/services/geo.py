@@ -17,9 +17,18 @@ CITY_CENTERS: dict[str, tuple[float, float, str]] = {
 }
 
 
+_CITY_ALIASES = {"bangalore": "Bengaluru", "bombay": "Mumbai", "madras": "Chennai"}
+
+
+def canonical_city(city: str) -> str:
+    """The catalogue's spelling of a city, for example "Bombay" is "Mumbai"."""
+    name = (city or "").strip()
+    return _CITY_ALIASES.get(name.lower(), name.title())
+
+
 def get_city_defaults(city: str) -> tuple[float, float, str]:
     for key, vals in CITY_CENTERS.items():
-        if key.lower() == (city or "").strip().lower():
+        if key == canonical_city(city):
             return vals
     return CITY_CENTERS["Bengaluru"]
 

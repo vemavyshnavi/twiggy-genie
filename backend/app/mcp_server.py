@@ -29,7 +29,7 @@ from app.mcp_schemas import (
     RestaurantsResult,
 )
 from app.services import commerce
-from app.services.geo import get_city_defaults
+from app.services.geo import canonical_city, get_city_defaults
 
 # Per-request authenticated user ID set by MCPAuthMiddleware (or Genie runner).
 _current_user_id: contextvars.ContextVar[Optional[int]] = contextvars.ContextVar("mcp_user_id", default=None)
@@ -96,7 +96,7 @@ def update_user_preferences(
         if allergens is not None:
             user.allergens = normalize_allergens(allergens)
         if city is not None:
-            c = city.strip().title()
+            c = canonical_city(city)
             lat, lng, default_label = get_city_defaults(c)
             user.city = c
             user.lat = lat

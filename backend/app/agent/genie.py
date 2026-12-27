@@ -18,11 +18,12 @@ from google import genai
 from google.genai import types
 from sqlalchemy.orm import Session
 
+from app.agent.commands import read_command, shown_dish_ids
 from app.agent.grounding import Checker, Facts, dish_line, dish_list
 from app.agent.intent import asks_to_remove, read_answer, read_budget, read_time_limit
 from app.config import settings
 from app.db.models import ChatMessage, ChatState, Dish, OrderConfirmation, User
-from app.guardrails.safety import normalize_allergens, normalize_diet
+from app.guardrails.safety import ALLERGEN_ALIASES, normalize_allergens, normalize_diet
 from app.mcp_server import execute_mcp_tool_for_user
 from app.services import commerce
 from app.services.geo import calculate_pricing
@@ -273,6 +274,7 @@ class _Turn:
         self.trace: list[dict] = []
         self.preview: Optional[dict] = None  # latest order preview still matching the cart
         self.proposed_changes: dict[str, Any] = {}
+        self.shown: list[str] = []  # dish IDs of the latest list the user saw, in that order
 
     def limits_text(self) -> str:
         limits = [f"a total of ₹{self.budget:.0f}"] if self.budget else []
@@ -600,9 +602,9 @@ def _run_deterministic_fallback(user: User, user_message: str, turn: _Turn) -> s
     low = user_message.lower().strip()
     call = turn.call
 
-    if re.search(r"\bcheck ?out\b|\bplace (?:the |my )?order\b", low):
-        result = call("prepare_order", {})
-        return "" if result["ok"] else f"I can't check out yet. {result['error']}"
+    command = read_command(user, user_message, turn)
+    if command is not None:
+        return command
 
     # 1. Ambiguous prompts
     if low in {"something nice", "surprise me", "food", "hungry", "hi", "hello"}:
@@ -613,17 +615,6 @@ def _run_deterministic_fallback(user: User, user_message: str, turn: _Turn) -> s
             "- Spice level (0 mild to 5 fiery)?\n"
             "- Total budget (including GST & delivery fee) or max delivery time?"
         )
-
-    if "make it two" in low or "make it 2" in low:
-        cart = call("get_cart", {}).get("cart", {})
-        if not cart.get("items"):
-            return (
-                "Your cart is currently empty — which dish would you like two of? "
-                f"Tell me a dish or cuisine and I'll find safe **{user.diet}** options in **{user.city}**."
-            )
-        first = cart["items"][0]
-        call("update_cart_item", {"dish_id": first["dish_id"], "quantity": 2})
-        return (f"Updated **{first['name']}** quantity to **2**. Review your live cart on the right whenever you're ready!")
 
     # 2. Check cart / clear cart
     if "clear cart" in low or "empty cart" in low:
@@ -642,16 +633,12 @@ def _run_deterministic_fallback(user: User, user_message: str, turn: _Turn) -> s
         )
 
     # 3. Direct allergen traps
-    allergen_keywords = {
-        "prawn": "shellfish",
-        "shrimp": "shellfish",
-        "crab": "shellfish",
-        "egg fried rice": "egg",
-        "egg ": "egg",
-    }
-    user_allergens = set(user.allergens or [])
-    for kw, alg in allergen_keywords.items():
-        if kw in low and alg in user_allergens:
+    user_allergens = set(normalize_allergens(user.allergens))
+    for match in re.finditer(r"[a-z]+", low):
+        kw = match[0]
+        alg = ALLERGEN_ALIASES.get(kw) or ALLERGEN_ALIASES.get(kw.removesuffix("s"))
+        negated = re.search(r"\b(?:no|not|without|avoid|allergic to|allergy to|and|or)\s+$", low[: match.start()])
+        if alg in user_allergens and not negated and not re.match(r"[\s-]*(?:free|allergy)", low[match.end() :]):
             alts = call("search_dishes", {"city": user.city, "limit": 3, "open_only": True}).get("dishes", [])
             alt_lines = "\n".join(
                 [f"- **{d['name']}** (`{d['id']}`) at {d['restaurant_name']} — ₹{d['price']:.0f} (total ~₹{d['estimated_total_with_fees']:.0f}, ETA {d['eta_minutes']}m)" for d in alts]
@@ -814,6 +801,7 @@ async def run_genie_turn_stream(
     user_id = user.id
     turn = _Turn(user, state.max_budget, state.max_eta_minutes, user_message)
     events: list[dict] = []
+    turn.shown = shown_dish_ids(db, user_id, session_id)
     mode = "gemini" if settings.gemini_api_key.strip() else "fallback"
     model = None
     answered = _answer_pending(db, user, state, pending, user_message) if pending else None

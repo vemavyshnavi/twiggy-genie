@@ -15,7 +15,7 @@ from app.auth.security import create_access_token, hash_password
 from app.db.models import Cart, User
 from app.db.session import get_db
 from app.guardrails.safety import normalize_allergens, normalize_diet
-from app.services.geo import get_city_defaults
+from app.services.geo import canonical_city, get_city_defaults
 from app.config import BACKEND_DIR
 
 router = APIRouter(prefix="/api/v1/evals", tags=["evals"])
@@ -41,7 +41,7 @@ def create_eval_token(payload: EvalTokenRequest, db: Session = Depends(get_db)):
             detail="Invalid diet. Use veg, jain, eggetarian, or nonveg.",
         )
 
-    city = payload.city.strip().title()
+    city = canonical_city(payload.city)
     lat, lng, default_address = get_city_defaults(city)
     if city.lower() not in {"bengaluru", "mumbai", "delhi", "hyderabad", "chennai", "pune"}:
         raise HTTPException(

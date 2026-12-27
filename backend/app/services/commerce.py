@@ -38,7 +38,7 @@ from app.guardrails.safety import (
     normalize_diet,
     wrap_untrusted_data,
 )
-from app.services.geo import calculate_eta_minutes, calculate_pricing, get_city_defaults
+from app.services.geo import calculate_eta_minutes, calculate_pricing, canonical_city, get_city_defaults
 from app.services.hours import is_open_now
 
 
@@ -219,7 +219,7 @@ def search_restaurants(
     limit: int = 30,
 ) -> list[dict]:
     q = db.query(Restaurant)
-    target_city = city
+    target_city = canonical_city(city) if city else city
     if target_city:
         q = q.filter(Restaurant.city.ilike(target_city.strip()))
     if cuisine:
@@ -377,6 +377,7 @@ def search_dishes(
 ) -> list[dict]:
     q = db.query(Dish).join(Restaurant, Dish.restaurant_id == Restaurant.id).options(joinedload(Dish.restaurant))
     target_city = city or (user.city if user else None)
+    target_city = canonical_city(target_city) if target_city else None
     if target_city:
         q = q.filter(Restaurant.city.ilike(target_city.strip()))
     if cuisine:
@@ -650,7 +651,7 @@ def _require_open(db: Session, user: User, rest: Restaurant, source: str, action
 
 
 def _require_same_city(db: Session, user: User, rest: Restaurant, source: str, action: str) -> None:
-    if rest.city.lower() == user.city.lower():
+    if rest.city.lower() == canonical_city(user.city).lower():
         return
     _log_audit(
         db,
