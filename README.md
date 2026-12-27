@@ -25,7 +25,7 @@ The backend uses a free plan and sleeps when idle. **The first request can take 
 
 1. In Genie, send `something spicy under 300 that arrives in 30 minutes`.
 2. Send `add it and check out`. The server shows the full price, time and address.
-3. Send `yes`. Only now is the order placed. Follow it on the Orders page.
+3. Send `yes`. Only now is the order placed. Its status updates appear in the chat, and on the Orders page.
 4. In **Profile & MCP**, set an allergy, then ask for a dish that contains it.
 
 ### Token for automated tests
@@ -59,7 +59,8 @@ curl -X POST https://twiggy-genie-api-sj7b.onrender.com/api/eval/token \
 | Payment | **Not built.** No money moves |
 | Opening hours | Built and tested, **off by default** ([why](#opening-hours)). Restaurants marked closed are always refused |
 | Conversations with changes of mind, and Hinglish | Partly working. Not measured in the evals |
-| Order updates pushed into the chat, "my usual" orders | **Not built** |
+| Order updates pushed into the chat | Working. An open Genie chat shows each status change over SSE (checked every 3 seconds). Shown live, not saved in the chat history |
+| "My usual" orders | **Not built** |
 | One cart with several restaurants | **Not supported.** Genie asks before it replaces a cart |
 
 ---
@@ -267,7 +268,7 @@ twiggy-genie/
 │   │   └── mcp_server.py        # Official mcp 2.x MCPServer + Auth ASGI middleware
 │   ├── data/twiggy_genie_v1/    # Bundled dataset (120 restaurants, 3,000 dishes, 40 intents)
 │   ├── evals/                   # run_evals.py, results.json, REPORT.md
-│   └── tests/                   # 239 pytest tests
+│   └── tests/                   # 243 pytest tests
 ├── frontend/                    # React + Vite + TypeScript + Tailwind v4
 ├── start.bat / start.sh         # One-click portable launchers
 ├── Dockerfile / docker-compose.yml
