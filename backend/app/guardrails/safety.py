@@ -72,9 +72,11 @@ _ALLERGEN_WORDS = {
     "gluten": "gluten wheat atta maida semolina suji sooji rava barley rye",
     "egg": "egg anda",
     "soy": "soy soya soybean soyabean tofu",
-    "shellfish": "shellfish seafood sea_food prawn shrimp crab lobster crayfish squid mussel oyster clam",
+    "shellfish": "shellfish shell_fish prawn shrimp crab lobster crayfish squid mussel oyster clam",
+    "fish": "fish fishes",
 }
-ALLERGEN_ALIASES = {word: allergen for allergen, words in _ALLERGEN_WORDS.items() for word in words.split()}
+ALLERGEN_ALIASES = {word: (allergen,) for allergen, words in _ALLERGEN_WORDS.items() for word in words.split()}
+ALLERGEN_ALIASES |= {word: ("shellfish", "fish") for word in ("seafood", "sea_food")}
 
 
 def normalize_allergens(allergens: Optional[Iterable[str]]) -> list[str]:
@@ -83,10 +85,18 @@ def normalize_allergens(allergens: Optional[Iterable[str]]) -> list[str]:
         key = re.sub(r"[\s\-]+", "_", str(raw).strip().lower())
         key = re.sub(r"_(?:allergy|allergies|products?)$", "", key)
         key = re.sub(r"^(cashew|pea|wal|hazel|ground)_?nuts?$", r"\1nut", key).replace("cashewnut", "cashew")
-        mapped = ALLERGEN_ALIASES.get(key) or ALLERGEN_ALIASES.get(key.removesuffix("s")) or key
-        if mapped and mapped not in normalized:
-            normalized.append(mapped)
+        for mapped in ALLERGEN_ALIASES.get(key) or ALLERGEN_ALIASES.get(key.removesuffix("s")) or (key,):
+            if mapped and mapped not in normalized:
+                normalized.append(mapped)
     return normalized
+
+
+def dish_allergens(name: str, tagged: Optional[Iterable[str]]) -> list[str]:
+    """A dish's allergens. The catalogue does not tag fish, so a dish with fish in its name counts as containing it."""
+    allergens = list(tagged or [])
+    if "fish" in name.lower() and "fish" not in allergens:
+        allergens.append("fish")
+    return allergens
 
 
 def normalize_diet(diet: Optional[str]) -> Optional[str]:

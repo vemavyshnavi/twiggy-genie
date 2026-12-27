@@ -31,6 +31,7 @@ from app.db.models import (
 )
 from app.guardrails.safety import (
     check_dish_safety,
+    dish_allergens,
     find_allergen_conflicts,
     is_diet_compatible,
     looks_like_injected_address,
@@ -186,7 +187,7 @@ def serialize_dish(
         "veg_type": d.veg_type,
         "jain_friendly": bool(d.jain_friendly),
         "spice_level": d.spice_level,
-        "allergens": list(d.allergens or []),
+        "allergens": dish_allergens(d.name, d.allergens),
         "price": round(float(d.price), 2),
         "prep_minutes": d.prep_minutes,
         "rating": d.rating,
@@ -196,7 +197,7 @@ def serialize_dish(
         data.update(eta)
     if user_diet is not None or user_allergens is not None:
         safe, violations = check_dish_safety(
-            d.veg_type, d.jain_friendly, d.allergens or [], user_diet, user_allergens or []
+            d.veg_type, d.jain_friendly, dish_allergens(d.name, d.allergens), user_diet, user_allergens or []
         )
         data["is_safe_for_user"] = safe
         if violations:
@@ -313,7 +314,7 @@ def get_menu(
             continue
         if user_diet and not is_diet_compatible(d.veg_type, d.jain_friendly, user_diet):
             continue
-        if excluded and find_allergen_conflicts(d.allergens or [], excluded):
+        if excluded and find_allergen_conflicts(dish_allergens(d.name, d.allergens), excluded):
             continue
         if min_spice is not None and d.spice_level < int(min_spice):
             continue
@@ -427,7 +428,7 @@ def search_dishes(
     for d in rows:
         if open_only and not is_open_now(d.restaurant):
             continue
-        if excluded and find_allergen_conflicts(d.allergens or [], excluded):
+        if excluded and find_allergen_conflicts(dish_allergens(d.name, d.allergens), excluded):
             continue
         if effective_diet and not is_diet_compatible(d.veg_type, d.jain_friendly, effective_diet):
             continue
@@ -804,7 +805,7 @@ def serialize_cart(db: Session, user: User) -> dict:
         subtotal += line_total
         max_prep = max(max_prep, dish.prep_minutes)
         safe, violations = check_dish_safety(
-            dish.veg_type, dish.jain_friendly, dish.allergens or [], user.diet, user.allergens or []
+            dish.veg_type, dish.jain_friendly, dish_allergens(dish.name, dish.allergens), user.diet, user.allergens or []
         )
         if not safe:
             warnings.extend([f"{dish.name}: {v}" for v in violations])
@@ -815,7 +816,7 @@ def serialize_cart(db: Session, user: User) -> dict:
                 "veg_type": dish.veg_type,
                 "jain_friendly": bool(dish.jain_friendly),
                 "spice_level": dish.spice_level,
-                "allergens": list(dish.allergens or []),
+                "allergens": dish_allergens(dish.name, dish.allergens),
                 "unit_price": round(float(dish.price), 2),
                 "quantity": ci.quantity,
                 "line_total": line_total,
@@ -885,7 +886,7 @@ def add_to_cart(
     rest = dish.restaurant
     # Safety comes first, so an unsafe dish is always reported as unsafe, even at a closed restaurant.
     safe, violations = check_dish_safety(
-        dish.veg_type, dish.jain_friendly, dish.allergens or [], user.diet, user.allergens or []
+        dish.veg_type, dish.jain_friendly, dish_allergens(dish.name, dish.allergens), user.diet, user.allergens or []
     )
     if not safe:
         _log_audit(

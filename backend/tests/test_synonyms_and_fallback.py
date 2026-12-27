@@ -30,7 +30,8 @@ def client():
 @pytest.mark.parametrize(
     "words, allergen",
     [
-        ("seafood|sea food|crab|crabs|Prawns|shrimp|lobster|squid", "shellfish"),
+        ("shellfish|shell fish|crab|crabs|Prawns|shrimp|lobster|squid", "shellfish"),
+        ("fish|fishes|fish allergy", "fish"),
         ("cashew|cashews|cashew nuts|almond|walnuts|pistachio|kaju|badam|tree nuts|tree-nut", "tree_nut"),
         ("paneer|cheese|curd|butter|ghee|yogurt|milk products", "dairy"),
         ("groundnuts|ground nut|peanut allergy", "peanut"),
@@ -164,5 +165,34 @@ def test_allergy_told_in_chat_is_saved_only_after_yes(client):
 
     assert saved() == []
     _say(client, headers, "yes")
-    assert saved() == ["shellfish", "tree_nut"]
+    assert saved() == ["shellfish", "fish", "tree_nut"]
     assert "can't add" in _say(client, headers, "I want crab curry")
+
+
+@pytest.mark.parametrize("word, blocked", [("fish", True), ("seafood", True), ("shellfish", False)])
+def test_fish_named_dishes_are_blocked_for_fish_and_seafood_only(client, word, blocked):
+    with SessionLocal() as db:
+        fish = next(d for d in db.query(Dish).filter(Dish.name == "Fish Fry") if d.restaurant.is_open)
+        dish_id, restaurant_id, city = fish.id, fish.restaurant_id, fish.restaurant.city
+        assert not fish.allergens  # the catalogue has no tag for it
+    headers = _user(client, city=city, allergens=[word])
+
+    added = client.post("/api/v1/cart/items", headers=headers, json={"dish_id": dish_id, "quantity": 1})
+    assert (added.status_code == 422) == blocked, added.text
+    assert bool(_cart(client, headers)) != blocked
+    found = client.get(f"/api/v1/restaurants/{restaurant_id}/menu?exclude_allergens={word}").json()
+    assert (dish_id not in [d["id"] for d in found["dishes"]]) == blocked
+
+
+def test_seafood_means_shellfish_and_fish():
+    assert normalize_allergens(["seafood"]) == normalize_allergens(["Sea Food"]) == ["shellfish", "fish"]
+
+
+def test_fish_allergy_saved_after_adding_blocks_checkout(client):
+    with SessionLocal() as db:
+        fish = next(d for d in db.query(Dish).filter(Dish.name == "Fish Fry") if d.restaurant.is_open)
+        dish_id, city = fish.id, fish.restaurant.city
+    headers = _user(client, city=city)
+    _say(client, headers, f"add {dish_id}")
+    client.patch("/api/v1/auth/me", headers=headers, json={"allergens": ["fish"]}).raise_for_status()
+    assert "can't check out" in _say(client, headers, "checkout")

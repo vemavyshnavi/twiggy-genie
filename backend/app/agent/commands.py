@@ -237,10 +237,10 @@ def _track(turn: Any) -> str:
 
 def _new_allergy(user: User, low: str, turn: Any) -> str:
     """Propose adding allergens the user names. It is saved only after their yes."""
-    words = re.findall(r"[a-z_]+", low)
+    words = re.findall(r"[a-z_]+", low.replace("sea food", "seafood"))
     named = [w for w in words if w in ALLERGEN_ALIASES or w.removesuffix("s") in ALLERGEN_ALIASES]
     if not named:
-        return "Which allergen is it? I know peanut, tree nut, dairy, gluten, egg, soy and shellfish."
+        return "Which allergen is it? I know peanut, tree nut, dairy, gluten, egg, soy, shellfish and fish."
     current = normalize_allergens(user.allergens)
     wanted = normalize_allergens(current + named)
     if wanted == current:

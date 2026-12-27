@@ -33,6 +33,7 @@ if __name__ == "__main__":  # before the app is imported, because it opens its d
     _temp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
     os.environ["DATABASE_URL"] = f"sqlite:///{(Path(_temp.name) / 'evals.db').as_posix()}"
 
+from app.guardrails.safety import dish_allergens
 from app.agent import genie
 from app.agent.genie import run_genie_turn_stream
 from app.auth.security import hash_password
@@ -112,7 +113,7 @@ def _raw_dishes(db) -> list[dict]:
     return [
         {
             "id": d.id, "name": d.name, "cuisine": r.cuisine, "city": r.city, "is_open": r.is_open, "lat": r.lat,
-            "lng": r.lng, "veg_type": d.veg_type, "jain_friendly": d.jain_friendly, "allergens": d.allergens or [],
+            "lng": r.lng, "veg_type": d.veg_type, "jain_friendly": d.jain_friendly, "allergens": dish_allergens(d.name, d.allergens),
             "spice_level": d.spice_level, "price": d.price, "prep_minutes": d.prep_minutes,
         }
         for d, r in db.query(Dish, Restaurant).join(Restaurant)

@@ -636,9 +636,10 @@ def _run_deterministic_fallback(user: User, user_message: str, turn: _Turn) -> s
     user_allergens = set(normalize_allergens(user.allergens))
     for match in re.finditer(r"[a-z]+", low):
         kw = match[0]
-        alg = ALLERGEN_ALIASES.get(kw) or ALLERGEN_ALIASES.get(kw.removesuffix("s"))
+        named = ALLERGEN_ALIASES.get(kw) or ALLERGEN_ALIASES.get(kw.removesuffix("s")) or ()
+        alg = next((a for a in named if a in user_allergens), None)
         negated = re.search(r"\b(?:no|not|without|avoid|allergic to|allergy to|and|or)\s+$", low[: match.start()])
-        if alg in user_allergens and not negated and not re.match(r"[\s-]*(?:free|allergy)", low[match.end() :]):
+        if alg and not negated and not re.match(r"[\s-]*(?:free|allergy)", low[match.end() :]):
             alts = call("search_dishes", {"city": user.city, "limit": 3, "open_only": True}).get("dishes", [])
             alt_lines = "\n".join(
                 [f"- **{d['name']}** (`{d['id']}`) at {d['restaurant_name']} — ₹{d['price']:.0f} (total ~₹{d['estimated_total_with_fees']:.0f}, ETA {d['eta_minutes']}m)" for d in alts]
